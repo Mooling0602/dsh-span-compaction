@@ -1,0 +1,186 @@
+/** Integration checks for the nudge guard against a minimal host event surface.
+ * Run with `node --test test/nudge-guard.test.ts`.
+ */
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import type { Context } from '@deepseek-ai/cordis'
+import { registerNudge } from '../src/nudge.ts'
+import { APPROVAL_TOOL } from '../src/approval.ts'
+
+// These callbacks are driven with the same event shapes as the host, while
+// unrelated services and fields are intentionally absent from the stub.
+type Handler = (...args: any[]) => any
+function host() {
+  const handlers = new Map<string, Handler>()
+  let guard: Handler | undefined
+  const catalog = ['read', 'edit', 'compact_targets', 'compact']
+  const ctx = {
+    tokenMeter: { measure: (session: { tokens: number }) => ({ totalTokens: session.tokens }) },
+    llm: { resolveModelInfo: async () => ({ context: { contextWindow: 1_000 } }) },
+    tools: {
+      guard: (fn: Handler) => { guard = fn; return () => { guard = undefined } },
+      get: (name: string) => catalog.includes(name) ? { name } : undefined,
+      restrict: () => assert.fail('guard must not alter tool visibility'),
+    },
+    on: (name: string, fn: Handler) => {
+      assert.equal(handlers.has(name), false, `duplicate listener ${name}`)
+      handlers.set(name, fn)
+      return () => { handlers.delete(name) }
+    },
+  }
+  let enabled = true
+  const dispose = registerNudge(ctx as unknown as Context, () => ({ enabled, ratio: 0.2, strongRatio: 0.5, minTokens: 0 }))
+  function agent(tokens = 800) { return { session: { tokens } } }
+  async function step(a: ReturnType<typeof agent>, turn: number, step = 1) {
+    const listener = handlers.get('agent/pre-step')!
+    return listener({ agent: a, turn, step, modelSelection: { provider: 'p', model: 'm' }, signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [], startsRequestSeries: true }))
+  }
+  function denial(a: ReturnType<typeof agent>, name = 'read') {
+    assert.ok(guard, 'guard must be registered')
+    return guard({ agent: a, name }) as string | undefined
+  }
+  function denied(a: ReturnType<typeof agent>, name = 'read') {
+    return denial(a, name) !== undefined
+  }
+  function result(a: ReturnType<typeof agent>, name: string, value: unknown, isError = false) {
+    const listener = handlers.get('tools/result')
+    assert.ok(listener, 'tools/result observer must be registered')
+    listener({ agent: a, name }, isError
+      ? { isError: true, error: { message: 'failed' }, content: [] }
+      : { isError: false, value, content: [] })
+  }
+  function reject(a: ReturnType<typeof agent>) {
+    const listener = handlers.get('session/event')!
+    listener(a.session, { type: 'approval/asked', data: { id: 'approval-1', toolName: APPROVAL_TOOL } })
+    listener(a.session, { type: 'approval/decided', data: { id: 'approval-1', outcome: 'rejected' } })
+  }
+  return { agent, step, denial, denied, result, reject, catalog, dispose, disable: () => { enabled = false } }
+}
+
+const candidates = { targets: [{ start: 1, end: 2 }], ranges: [], totalTokens: 800, compactableTokens: 300, note: '' }
+const empty = { targets: [], ranges: [], totalTokens: 800, compactableTokens: 0, note: '' }
+
+test('strong turn blocks other tools without changing the catalog and allows compaction tools', async () => {
+  const h = host(); const a = h.agent()
+  try {
+    const before = [...h.catalog]
+    const decision = await h.step(a, 1)
+    assert.equal(decision.startsRequestSeries, true)
+    assert.deepEqual(h.catalog, before)
+    assert.equal(h.denied(a, 'read'), true)
+    assert.equal(h.denied(a, 'edit'), true)
+    assert.equal(h.denied(a, 'compact_targets'), false)
+    assert.equal(h.denied(a, 'compact'), false)
+    h.result(a, 'compact_targets', candidates)
+    await h.step(a, 1, 2)
+    assert.equal(h.denied(a), true, 'available candidates still require a compact attempt')
+    h.result(a, 'compact_targets', { ...empty, ranges: [{ start: 1, end: 2 }] })
+    await h.step(a, 1, 3)
+    assert.equal(h.denied(a), true, 'a suggested range also counts as a candidate')
+  } finally { h.dispose() }
+})
+
+test('a crossing mid-turn is allowed until the next turn begins', async () => {
+  const h = host(); const a = h.agent(300)
+  try {
+    await h.step(a, 1)
+    assert.equal(h.denied(a), false)
+    a.session.tokens = 800
+    await h.step(a, 1, 2)
+    assert.equal(h.denied(a), false)
+    await h.step(a, 2)
+    assert.equal(h.denied(a), true)
+  } finally { h.dispose() }
+})
+
+test('first observation mid-turn does not activate guard until a new turn', async () => {
+  const h = host(); const a = h.agent()
+  try {
+    await h.step(a, 1, 2)
+    assert.equal(h.denied(a), false)
+    await h.step(a, 1, 3)
+    assert.equal(h.denied(a), false)
+    await h.step(a, 2, 1)
+    assert.equal(h.denied(a), true)
+  } finally { h.dispose() }
+})
+
+test('guards and rejection are isolated by session and reset on the next turn', async () => {
+  const h = host(); const a = h.agent(); const b = h.agent()
+  try {
+    await h.step(a, 1); await h.step(b, 1)
+    assert.equal(h.denied(a), true); assert.equal(h.denied(b), true)
+    h.reject(a)
+    assert.equal(h.denied(a), true, 'rejection cannot unblock sibling calls in the same batch')
+    await h.step(a, 1, 2)
+    assert.equal(h.denied(a), false)
+    assert.equal(h.denied(b), true)
+    await h.step(a, 2)
+    assert.equal(h.denied(a), true)
+    a.session.tokens = 100
+    await h.step(a, 3)
+    assert.equal(h.denied(a), false)
+  } finally { h.dispose() }
+})
+
+for (const [name, tool, value, isError] of [
+  ['no candidates', 'compact_targets', empty, false],
+  ['candidate lookup failure', 'compact_targets', undefined, true],
+  ['successful compaction', 'compact', { ok: true }, false],
+  ['unsuccessful compaction', 'compact', { ok: false }, false],
+  ['failed compaction', 'compact', undefined, true],
+] as const) {
+  test(`${name} releases on the next step, not within the same batch`, async () => {
+    const h = host(); const a = h.agent()
+    try {
+      await h.step(a, 1)
+      assert.equal(h.denied(a), true)
+      h.result(a, tool, value, isError)
+      assert.equal(h.denied(a), true)
+      await h.step(a, 1, 2)
+      assert.equal(h.denied(a), false)
+      await h.step(a, 2)
+      assert.equal(h.denied(a), true, 'next turn must evaluate pressure again')
+    } finally { h.dispose() }
+  })
+}
+
+test('PTC transport fails open on the next step without allowing sibling calls', async () => {
+  const h = host(); const a = h.agent()
+  try {
+    await h.step(a, 1)
+    const reason = h.denial(a, 'run_code')
+    assert.match(reason!, /run_code call was blocked and did not execute/)
+    assert.match(reason!, /no candidates were queried and no compaction was performed/)
+    assert.match(reason!, /use run_code to call compact_targets, then call compact/)
+    assert.doesNotMatch(reason!, /release|next step|fail.open/i)
+    assert.equal(h.denied(a, 'read'), true)
+    await h.step(a, 1, 2)
+    assert.equal(h.denied(a, 'run_code'), false)
+    assert.equal(h.denied(a, 'read'), false)
+    await h.step(a, 2)
+    assert.equal(h.denied(a, 'read'), true)
+  } finally { h.dispose() }
+})
+
+test('missing compaction tools never lock the session', async () => {
+  for (const missing of ['compact', 'compact_targets']) {
+    const h = host(); const a = h.agent()
+    try {
+      h.catalog.splice(h.catalog.indexOf(missing), 1)
+      await h.step(a, 1)
+      assert.equal(h.denied(a), false)
+    } finally { h.dispose() }
+  }
+})
+
+test('disabling nudge removes an active guard and dispose unregisters listeners', async () => {
+  const h = host(); const a = h.agent()
+  await h.step(a, 1)
+  assert.equal(h.denied(a), true)
+  h.disable()
+  await h.step(a, 1, 2)
+  assert.equal(h.denied(a), false)
+  h.dispose()
+})

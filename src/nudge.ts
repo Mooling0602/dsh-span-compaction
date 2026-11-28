@@ -4,7 +4,8 @@
  * When the conversation approaches the model's context window, inject a short
  * reminder into the step telling the model it may compact a chosen range with
  * its own summary via `compact_targets` / `compact`. The nudge never compacts
- * anything itself and never blocks a step: it only informs the model. This is
+ * anything itself. A strong reminder at turn start guards other tool calls until
+ * the compaction attempt settles. This is
  * the DCP-style counterpart to the automatic engine, which stays enabled as an
  * overflow safety net.
  *
@@ -121,6 +122,7 @@ export function buildStrongReminder(facts: ReminderFacts): string {
   return [
     '<span-compaction-reminder>',
     `Context pressure is high: ${pressureReading(facts)}.`,
+    'At the start of a high-pressure turn, other tools may be blocked until you call compact_targets and attempt compact. If no worthwhile suggested candidates exist, continue normally; the lists are suggestions, not all possible ranges.',
     'Each step, judge whether a safe cut point exists now. If the next step does not depend on older finished history, compact immediately: call compact_targets, then one compact on the largest finished block with your own summary. Do not wait for the task to end.',
     '- You should compact this session now, and save unanswered questions, pending tasks or anything you should still remember. You can compact after the present action is done, but do not delay too long.',
     '- If the user declined a compaction or asked you not to retry, ignore this and reply.',
@@ -247,6 +249,7 @@ async function shouldNudge(
   agent: Agent,
   payload: { modelSelection: Readonly<{ provider: string; model: string }>; signal: AbortSignal; step: number; turn: number },
   config: Required<NudgeConfig>,
+  turnStart: boolean,
 ): Promise<{ nudge: boolean; reason: NudgeReason | undefined; tokens: number; window: number | undefined }> {
   const measured = ctx.tokenMeter.measure(agent.session)
   const info = await ctx.llm.resolveModelInfo(
@@ -254,9 +257,6 @@ async function shouldNudge(
     payload.modelSelection.model,
     payload.signal,
   )
-  const turnStart = lastTurns.get(agent) !== payload.turn
-  lastTurns.set(agent, payload.turn)
-  sessionTurns.set(agent.session, payload.turn)
   const decision = nudgePressure(
     measured.totalTokens,
     info.context?.contextWindow,
@@ -277,6 +277,43 @@ async function shouldNudge(
  * @returns a disposer that removes both listeners.
  */
 export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfig) = {}): () => void {
+  // A settled attempt is released only at the next step, after the entire tool
+  // batch has finished. Otherwise a concurrent call could slip past the guard.
+  const locks = new WeakMap<Agent, { turn: number; settled: boolean }>()
+  const offGuard = ctx.tools.guard(exec => {
+    if (exec.agent === undefined || exec.name === 'compact_targets' || exec.name === 'compact') return
+    const lock = locks.get(exec.agent as Agent)
+    if (lock === undefined) return
+    if ((typeof raw === 'function' ? raw() : raw).enabled === false) {
+      locks.delete(exec.agent as Agent)
+      return
+    }
+    // PTC exposes only run_code to the model, so denying it indefinitely would
+    // make even the two compaction tools unreachable. Deny this call, but let
+    // the next step proceed; never admit arbitrary code through the guard.
+    if (exec.name === 'run_code') {
+      lock.settled = true
+      return 'Context pressure: this run_code call was blocked and did not execute, so no candidates were queried and no compaction was performed by this call. Please use run_code to call compact_targets, then call compact based on the result.'
+    }
+    return 'Context pressure: call compact_targets and attempt compact before other tools; if no suggested candidates exist, continue on the next step.'
+  })
+  const offResult = ctx.on('tools/result', (exec, result) => {
+    if (exec.agent === undefined) return
+    const lock = locks.get(exec.agent as Agent)
+    if (lock === undefined) return
+    if (exec.name === 'compact') {
+      lock.settled = true
+    } else if (exec.name === 'compact_targets') {
+      if (result.isError) {
+        lock.settled = true
+      } else {
+        const value = result.value
+        if (value !== null && typeof value === 'object' && !Array.isArray(value)
+          && Array.isArray(value.targets) && Array.isArray(value.ranges)
+          && value.targets.length === 0 && value.ranges.length === 0) lock.settled = true
+      }
+    }
+  }, { global: true })
   const offApproval = ctx.on('session/event', (session, event) => {
     if (event.type === 'approval/asked') {
       if (event.data.toolName === APPROVAL_TOOL) pendingCompactAsks.set(event.data.id, session)
@@ -299,15 +336,29 @@ export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfi
       minTokens: parsed.minTokens ?? DEFAULT_NUDGE_MIN_TOKENS,
       everySteps: parsed.everySteps ?? DEFAULT_NUDGE_EVERY_STEPS,
     }
-    if (!config.enabled || decision.kind !== 'enter' || payload.signal.aborted) return decision
+    const agent = payload.agent
+    const turnStart = lastTurns.get(agent) !== payload.turn
+    const lock = locks.get(agent)
+    if (!config.enabled || turnStart || lock?.settled || rejectedTurns.get(agent.session) === payload.turn) {
+      locks.delete(agent)
+    }
+    if (decision.kind !== 'enter' || payload.signal.aborted) return decision
+    lastTurns.set(agent, payload.turn)
+    sessionTurns.set(agent.session, payload.turn)
+    if (!config.enabled) return decision
     let pressure: { nudge: boolean; reason: NudgeReason | undefined; tokens: number; window: number | undefined }
     try {
-      pressure = await shouldNudge(ctx, payload.agent, payload, config)
+      pressure = await shouldNudge(ctx, agent, payload, config, turnStart)
     } catch {
       // Never break a step because the nudge could not price the model.
       return decision
     }
     if (!pressure.nudge) return decision
+    if (turnStart && payload.step === 1 && pressure.reason === 'strong'
+      && ctx.tools.get('compact_targets', agent) !== undefined
+      && ctx.tools.get('compact', agent) !== undefined) {
+      locks.set(agent, { turn: payload.turn, settled: false })
+    }
 
     const facts = { tokens: pressure.tokens, window: pressure.window, ratio: config.ratio }
     const text = pressure.reason === 'strong'
@@ -333,5 +384,8 @@ export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfi
   return () => {
     offStep()
     offApproval()
+    offResult()
+    offGuard()
+    pendingCompactAsks.clear()
   }
 }

@@ -119,7 +119,7 @@ minus the summary itself. Compacting a few thousand priced tokens with a long
 summary can move the session total by only a percent; pick a span that is much
 larger than the summary you can write for it.
 
-A pre-step nudge (`<span-compaction-reminder>`) quotes the context reading once priced context crosses `nudgeRatio` of the model window **and** `nudgeMinTokens`. It asks the model to compact at a safe pause — a point where the next step does not depend on older finished history — instead of waiting for the task to end, and while the model defers it repeats at `nudgeEverySteps` with a pressure-delta guard. A new turn that opens above the threshold gets one reminder immediately — the strong reminder when it is already at `nudgeStrongRatio` — so the model can compact before starting the task, and from `nudgeStrongRatio` of the window every step carries a short reminder. The nudge never runs compaction itself. A user who declines a compaction approval pauses the strong cadence for the rest of that turn only; the next turn still opens with its reminder, and the strong cadence resumes while pressure stays above the threshold. Steps count across turns even though each turn's step numbering restarts at 1.
+A pre-step nudge (`<span-compaction-reminder>`) quotes the context reading once priced context crosses `nudgeRatio` of the model window **and** `nudgeMinTokens`. It asks the model to compact at a safe pause — a point where the next step does not depend on older finished history — instead of waiting for the task to end, and while the model defers it repeats at `nudgeEverySteps` with a pressure-delta guard. A new turn that opens above the threshold gets one reminder immediately — the strong reminder when it is already at `nudgeStrongRatio` — so the model can compact before starting the task, and from `nudgeStrongRatio` of the window every step carries a short reminder. The nudge never runs compaction itself. When a new turn starts above the strong threshold, tool execution is temporarily restricted to `compact_targets` and `compact` without changing the tool list; crossing the threshold mid-turn does not start the restriction. The guard releases on the next step after a compaction attempt, a candidate lookup failure or an empty suggestion list. In the `run_code` transport, its first call is denied and the guard releases on the next step because otherwise the compaction tools would be unreachable; this is a fail-open fallback, not enforcement for that mode. A user who declines a compaction approval releases the guard and pauses the strong cadence for the rest of that turn only; a refusal expressed only in natural language does not reliably release the guard automatically. The next turn still opens with its reminder, and the strong cadence resumes while pressure stays above the threshold. Steps count across turns even though each turn's step numbering restarts at 1.
 
 ## Configuration
 
@@ -194,9 +194,7 @@ Three limits are worth knowing:
   on the whole request (system prompt, tool schemas and the retained tail are
   outside it) and it does not limit the manual `/compact`, which keeps the stock
   whole-range selection.
-- A reminder is a suggestion to the model. It never compacts anything, and it is
-  suppressed while the tools are disabled, because there would be nothing for the
-  model to call.
+- A reminder never compacts anything and is suppressed while the tools are disabled. At a new turn above the strong threshold, a guard temporarily denies other tool executions without changing the tool list; it does not start blocking halfway through a turn.
 - A reminder needs both `nudgeRatio` of the window and `nudgeMinTokens`; with an
   unknown window it needs twice `nudgeMinTokens`. A new turn that opens above it
   gets one reminder immediately (the strong reminder once above
