@@ -32,6 +32,7 @@ export function mountHooks(ctx, config) {
     // call, so hiding the tools pauses the reminder instead of leaving it to fire.
     const stopNudge = registerNudge(ctx, () => ({
         enabled: toolsEnabled() && readLive(config.nudgeEnabled) !== false,
+        enforce: readLive(config.nudgeEnforce),
         ratio: readLive(config.nudgeRatio),
         strongRatio: readLive(config.nudgeStrongRatio),
         minTokens: readLive(config.nudgeMinTokens),

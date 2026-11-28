@@ -35,6 +35,7 @@ test('the page declares one control per setting, flat and in order', () => {
     'thresholdRatio',
     'toolsEnabled',
     'nudgeEnabled',
+    'nudgeEnforce',
     'nudgeRatio',
     'nudgeStrongRatio',
     'nudgeMinTokens',
@@ -53,13 +54,18 @@ test('every field has copy in both dictionaries', () => {
   }
 })
 
+test('enforcement copy states the default is off in both languages', () => {
+  assert.match(en.enforceHint, /^Default off\./)
+  assert.match(zh.enforceHint, /^默认关闭。/)
+})
+
 test('both dictionaries carry exactly the same keys', () => {
   assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort())
 })
 
 test('the boolean spec keeps the Host type and stages both ways', () => {
-  const spec = settingsBooleanField('toolsEnabled')
-  assert.equal(spec.field, 'toolsEnabled')
+  const spec = settingsBooleanField('nudgeEnforce')
+  assert.equal(spec.field, 'nudgeEnforce')
   assert.equal(spec.format(true), 'on')
   assert.equal(spec.format(false), 'off')
   assert.equal(spec.format(undefined), '')

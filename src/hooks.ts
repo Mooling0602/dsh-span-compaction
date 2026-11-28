@@ -25,6 +25,8 @@ export interface HooksConfig {
   toolsEnabled?: LiveValue<boolean>
   /** Whether the context-pressure reminder may fire. */
   nudgeEnabled?: LiveValue<boolean>
+  /** Whether strong reminders enforce a tool guard at turn start. */
+  nudgeEnforce?: LiveValue<boolean>
   /** Context window ratio the reminder waits for. */
   nudgeRatio?: LiveValue<number>
   /** Share of the window from which every step carries a reminder. */
@@ -51,6 +53,7 @@ export function mountHooks(ctx: Context, config: HooksConfig): () => void {
   // call, so hiding the tools pauses the reminder instead of leaving it to fire.
   const stopNudge = registerNudge(ctx, () => ({
     enabled: toolsEnabled() && readLive(config.nudgeEnabled) !== false,
+    enforce: readLive(config.nudgeEnforce),
     ratio: readLive(config.nudgeRatio),
     strongRatio: readLive(config.nudgeStrongRatio),
     minTokens: readLive(config.nudgeMinTokens),

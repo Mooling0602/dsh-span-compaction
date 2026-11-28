@@ -33,6 +33,7 @@ async function atest(name: string, body: () => Promise<void>) {
 
 const cfg = (over: Partial<Required<NudgeConfig>> = {}): Required<NudgeConfig> => ({
   enabled: true,
+  enforce: true,
   ratio: 0.7,
   strongRatio: 0.25,
   minTokens: 50_000,

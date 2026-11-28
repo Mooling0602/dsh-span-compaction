@@ -10,7 +10,7 @@ import { APPROVAL_TOOL } from '../src/approval.ts'
 // These callbacks are driven with the same event shapes as the host, while
 // unrelated services and fields are intentionally absent from the stub.
 type Handler = (...args: any[]) => any
-function host() {
+function host(enforceDefault: boolean | null = true) {
   const handlers = new Map<string, Handler>()
   let guard: Handler | undefined
   const catalog = ['read', 'edit', 'compact_targets', 'compact']
@@ -29,7 +29,8 @@ function host() {
     },
   }
   let enabled = true
-  const dispose = registerNudge(ctx as unknown as Context, () => ({ enabled, ratio: 0.2, strongRatio: 0.5, minTokens: 0 }))
+  let enforce: boolean | undefined = enforceDefault ?? undefined
+  const dispose = registerNudge(ctx as unknown as Context, () => ({ enabled, ...(enforce === undefined ? {} : { enforce }), ratio: 0.2, strongRatio: 0.5, minTokens: 0 }))
   function agent(tokens = 800) { return { session: { tokens } } }
   async function step(a: ReturnType<typeof agent>, turn: number, step = 1) {
     const listener = handlers.get('agent/pre-step')!
@@ -55,7 +56,7 @@ function host() {
     listener(a.session, { type: 'approval/asked', data: { id: 'approval-1', toolName: APPROVAL_TOOL } })
     listener(a.session, { type: 'approval/decided', data: { id: 'approval-1', outcome: 'rejected' } })
   }
-  return { agent, step, denial, denied, result, reject, catalog, dispose, disable: () => { enabled = false } }
+  return { agent, step, denial, denied, result, reject, catalog, dispose, disable: () => { enabled = false }, setEnforce: (value: boolean) => { enforce = value; handlers.get('loader/volatile-update')?.([['nudgeEnforce']]) } }
 }
 
 const candidates = { targets: [{ start: 1, end: 2 }], ranges: [], totalTokens: 800, compactableTokens: 300, note: '' }
@@ -78,6 +79,73 @@ test('strong turn blocks other tools without changing the catalog and allows com
     h.result(a, 'compact_targets', { ...empty, ranges: [{ start: 1, end: 2 }] })
     await h.step(a, 1, 3)
     assert.equal(h.denied(a), true, 'a suggested range also counts as a candidate')
+  } finally { h.dispose() }
+})
+
+test('enforcement defaults off while strong reminders remain active', async () => {
+  const h = host(null); const a = h.agent()
+  try {
+    const decision = await h.step(a, 1)
+    assert.match(decision.messages[0].content[0].text, /Context pressure is high/)
+    assert.equal(h.denied(a), false)
+  } finally { h.dispose() }
+})
+
+test('disabled enforcement retains strong reminders without blocking tools', async () => {
+  const h = host(); const a = h.agent()
+  try {
+    h.setEnforce(false)
+    const first = await h.step(a, 1)
+    assert.match(first.messages[0].content[0].text, /Context pressure is high/)
+    assert.equal(h.denied(a), false)
+    const second = await h.step(a, 1, 2)
+    assert.match(second.messages[0].content[0].text, /Context pressure is high/)
+    assert.equal(h.denied(a), false)
+  } finally { h.dispose() }
+})
+
+test('turning enforcement off releases an active lock immediately and re-enabling waits for the next turn', async () => {
+  const h = host(); const a = h.agent()
+  try {
+    await h.step(a, 1)
+    assert.equal(h.denied(a), true)
+    h.setEnforce(false)
+    assert.equal(h.denied(a), false, 'no step boundary is needed to release the guard')
+    h.setEnforce(true)
+    assert.equal(h.denied(a), false)
+    const decision = await h.step(a, 1, 2)
+    assert.match(decision.messages[0].content[0].text, /Context pressure is high/)
+    assert.equal(h.denied(a), false)
+    await h.step(a, 2)
+    assert.equal(h.denied(a), true)
+  } finally { h.dispose() }
+})
+
+test('a volatile off-on update cannot revive a previous lock', async () => {
+  const h = host(); const a = h.agent()
+  try {
+    await h.step(a, 1)
+    assert.equal(h.denied(a), true)
+    h.setEnforce(false)
+    h.setEnforce(true)
+    assert.equal(h.denied(a), false)
+    await h.step(a, 1, 2)
+    assert.equal(h.denied(a), false)
+    await h.step(a, 2)
+    assert.equal(h.denied(a), true)
+  } finally { h.dispose() }
+})
+
+test('enabling enforcement mid-turn takes effect on the next turn', async () => {
+  const h = host(); const a = h.agent()
+  try {
+    h.setEnforce(false)
+    await h.step(a, 1)
+    h.setEnforce(true)
+    await h.step(a, 1, 2)
+    assert.equal(h.denied(a), false)
+    await h.step(a, 2)
+    assert.equal(h.denied(a), true)
   } finally { h.dispose() }
 })
 

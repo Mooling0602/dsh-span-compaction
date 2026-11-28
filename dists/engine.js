@@ -88,6 +88,9 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
         nudgeEnabled: z.boolean().default(true)
             .description('Context-pressure reminder. Only reminds the model; never runs compaction by itself.')
             .i18n({ zh: '上下文压力提醒：只提醒模型，不会自行执行压缩；模型工具关闭时暂停提醒。' }).volatile(),
+        nudgeEnforce: z.boolean().default(false)
+            .description('Block other tools at the start of a high-pressure turn until a compaction attempt settles. Turning this off keeps the reminders and approvals.')
+            .i18n({ zh: '强提醒时在新轮次开始拦截其他工具，直到压缩尝试结束；关闭后仍保留提醒和审批。' }).volatile(),
         nudgeRatio: z.number().min(0.01).max(1).default(DEFAULT_NUDGE_RATIO)
             .description('Context window ratio (0.01–1). Both this ratio and the token floor must be reached.')
             .i18n({ zh: '上下文窗口占比（0.01–1）：需同时达到此比例和最低 token 数。' }).volatile(),
@@ -118,7 +121,7 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
     constructor(ctx, config = {}) {
         // These keys belong to this plugin, not to the stock engine, and the stock
         // resolver rejects keys it does not know.
-        const { spanBudgetTokens = DEFAULT_SPAN_BUDGET_TOKENS, thresholdRatio: thresholdRatioLive, takeoverPresets: _takeoverPresets, toolsEnabled: _toolsEnabled, nudgeEnabled: _nudgeEnabled, nudgeRatio: _nudgeRatio, nudgeStrongRatio: _nudgeStrongRatio, nudgeMinTokens: _nudgeMinTokens, nudgeEverySteps: _nudgeEverySteps, approveCompact: _approveCompact, exemptTargets: _exemptTargets, ...stock } = config;
+        const { spanBudgetTokens = DEFAULT_SPAN_BUDGET_TOKENS, thresholdRatio: thresholdRatioLive, takeoverPresets: _takeoverPresets, toolsEnabled: _toolsEnabled, nudgeEnabled: _nudgeEnabled, nudgeEnforce: _nudgeEnforce, nudgeRatio: _nudgeRatio, nudgeStrongRatio: _nudgeStrongRatio, nudgeMinTokens: _nudgeMinTokens, nudgeEverySteps: _nudgeEverySteps, approveCompact: _approveCompact, exemptTargets: _exemptTargets, ...stock } = config;
         // The stock resolver compares numbers, so a volatile reference cannot ride
         // through it: the initial value is resolved once, and the live value is
         // applied on top of the resolved policy below.

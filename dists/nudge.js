@@ -96,6 +96,7 @@ export function buildTurnReminder(facts) {
 }
 const nudgeConfig = z.object({
     enabled: z.boolean(),
+    enforce: z.boolean(),
     ratio: z.number(),
     strongRatio: z.number(),
     minTokens: z.number().step(1).min(0),
@@ -198,17 +199,29 @@ async function shouldNudge(ctx, agent, payload, config, turnStart) {
 export function registerNudge(ctx, raw = {}) {
     // A settled attempt is released only at the next step, after the entire tool
     // batch has finished. Otherwise a concurrent call could slip past the guard.
-    const locks = new WeakMap();
+    let locks = new WeakMap();
+    let lockGeneration = 0;
+    // Loader emits this on the owning fiber after committing volatile references.
+    const offConfig = ctx.on('loader/volatile-update', () => {
+        const current = typeof raw === 'function' ? raw() : raw;
+        if (current.enabled === false || current.enforce !== true) {
+            locks = new WeakMap();
+            lockGeneration++;
+        }
+    });
     const offGuard = ctx.tools.guard(exec => {
-        if (exec.agent === undefined || exec.name === 'compact_targets' || exec.name === 'compact')
+        if (exec.agent === undefined)
             return;
         const lock = locks.get(exec.agent);
         if (lock === undefined)
             return;
-        if ((typeof raw === 'function' ? raw() : raw).enabled === false) {
+        const current = typeof raw === 'function' ? raw() : raw;
+        if (current.enabled === false || current.enforce !== true) {
             locks.delete(exec.agent);
             return;
         }
+        if (exec.name === 'compact_targets' || exec.name === 'compact')
+            return;
         // PTC exposes only run_code to the model, so denying it indefinitely would
         // make even the two compaction tools unreachable. Deny this call, but let
         // the next step proceed; never admit arbitrary code through the guard.
@@ -260,6 +273,7 @@ export function registerNudge(ctx, raw = {}) {
         const parsed = nudgeConfig(typeof raw === 'function' ? raw() : raw);
         const config = {
             enabled: parsed.enabled ?? true,
+            enforce: parsed.enforce ?? false,
             ratio: parsed.ratio ?? DEFAULT_NUDGE_RATIO,
             strongRatio: parsed.strongRatio ?? DEFAULT_NUDGE_STRONG_RATIO,
             minTokens: parsed.minTokens ?? DEFAULT_NUDGE_MIN_TOKENS,
@@ -268,7 +282,7 @@ export function registerNudge(ctx, raw = {}) {
         const agent = payload.agent;
         const turnStart = lastTurns.get(agent) !== payload.turn;
         const lock = locks.get(agent);
-        if (!config.enabled || turnStart || lock?.settled || rejectedTurns.get(agent.session) === payload.turn) {
+        if (!config.enabled || !config.enforce || turnStart || lock?.settled || rejectedTurns.get(agent.session) === payload.turn) {
             locks.delete(agent);
         }
         if (decision.kind !== 'enter' || payload.signal.aborted)
@@ -277,6 +291,7 @@ export function registerNudge(ctx, raw = {}) {
         sessionTurns.set(agent.session, payload.turn);
         if (!config.enabled)
             return decision;
+        const generation = lockGeneration;
         let pressure;
         try {
             pressure = await shouldNudge(ctx, agent, payload, config, turnStart);
@@ -287,7 +302,9 @@ export function registerNudge(ctx, raw = {}) {
         }
         if (!pressure.nudge)
             return decision;
-        if (turnStart && payload.step === 1 && pressure.reason === 'strong'
+        const current = typeof raw === 'function' ? raw() : raw;
+        if (generation === lockGeneration && config.enforce && current.enforce === true && current.enabled !== false
+            && turnStart && payload.step === 1 && pressure.reason === 'strong'
             && ctx.tools.get('compact_targets', agent) !== undefined
             && ctx.tools.get('compact', agent) !== undefined) {
             locks.set(agent, { turn: payload.turn, settled: false });
@@ -314,6 +331,7 @@ export function registerNudge(ctx, raw = {}) {
     }, { global: true });
     return () => {
         offStep();
+        offConfig();
         offApproval();
         offResult();
         offGuard();

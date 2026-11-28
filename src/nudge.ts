@@ -30,6 +30,12 @@ import type {} from '@deepseek-ai/dsh-user-approval'
 import z from '@deepseek-ai/schemastery'
 import { APPROVAL_TOOL } from './approval.ts'
 
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'loader/volatile-update'(paths: readonly (readonly string[])[]): void
+  }
+}
+
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'dsh-span-compaction': {
@@ -51,11 +57,14 @@ export const DEFAULT_NUDGE_EVERY_STEPS = 10
 
 export interface NudgeConfig {
   enabled?: boolean
+  enforce?: boolean
   ratio?: number
   strongRatio?: number
   minTokens?: number
   everySteps?: number
 }
+
+type ResolvedNudgeConfig = Required<Omit<NudgeConfig, 'enforce'>> & Pick<NudgeConfig, 'enforce'>
 
 /** Facts the reminder quotes, so the model decides from numbers instead of vibes. */
 export interface ReminderFacts {
@@ -147,6 +156,7 @@ export function buildTurnReminder(facts: ReminderFacts): string {
 
 const nudgeConfig = z.object({
   enabled: z.boolean(),
+  enforce: z.boolean(),
   ratio: z.number(),
   strongRatio: z.number(),
   minTokens: z.number().step(1).min(0),
@@ -220,7 +230,7 @@ export function nudgePressure(
   window: number | undefined,
   step: number,
   state: NudgeState | undefined,
-  config: Required<NudgeConfig>,
+  config: ResolvedNudgeConfig,
   burst: NudgeBurst = {},
 ): { nudge: boolean; reason: NudgeReason | undefined; state: NudgeState | undefined; tokens: number; window: number | undefined } {
   const quiet = { nudge: false, reason: undefined, state, tokens: totalTokens, window } as const
@@ -248,7 +258,7 @@ async function shouldNudge(
   ctx: Context,
   agent: Agent,
   payload: { modelSelection: Readonly<{ provider: string; model: string }>; signal: AbortSignal; step: number; turn: number },
-  config: Required<NudgeConfig>,
+  config: ResolvedNudgeConfig,
   turnStart: boolean,
 ): Promise<{ nudge: boolean; reason: NudgeReason | undefined; tokens: number; window: number | undefined }> {
   const measured = ctx.tokenMeter.measure(agent.session)
@@ -279,15 +289,26 @@ async function shouldNudge(
 export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfig) = {}): () => void {
   // A settled attempt is released only at the next step, after the entire tool
   // batch has finished. Otherwise a concurrent call could slip past the guard.
-  const locks = new WeakMap<Agent, { turn: number; settled: boolean }>()
+  let locks = new WeakMap<Agent, { turn: number; settled: boolean }>()
+  let lockGeneration = 0
+  // Loader emits this on the owning fiber after committing volatile references.
+  const offConfig = ctx.on('loader/volatile-update', () => {
+    const current = typeof raw === 'function' ? raw() : raw
+    if (current.enabled === false || current.enforce !== true) {
+      locks = new WeakMap()
+      lockGeneration++
+    }
+  })
   const offGuard = ctx.tools.guard(exec => {
-    if (exec.agent === undefined || exec.name === 'compact_targets' || exec.name === 'compact') return
+    if (exec.agent === undefined) return
     const lock = locks.get(exec.agent as Agent)
     if (lock === undefined) return
-    if ((typeof raw === 'function' ? raw() : raw).enabled === false) {
+    const current = typeof raw === 'function' ? raw() : raw
+    if (current.enabled === false || current.enforce !== true) {
       locks.delete(exec.agent as Agent)
       return
     }
+    if (exec.name === 'compact_targets' || exec.name === 'compact') return
     // PTC exposes only run_code to the model, so denying it indefinitely would
     // make even the two compaction tools unreachable. Deny this call, but let
     // the next step proceed; never admit arbitrary code through the guard.
@@ -329,8 +350,9 @@ export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfi
   const offStep = ctx.on('agent/pre-step', async (payload, next): Promise<PreStepDecision> => {
     const decision = await next()
     const parsed = nudgeConfig(typeof raw === 'function' ? raw() : raw)
-    const config: Required<NudgeConfig> = {
+    const config: ResolvedNudgeConfig = {
       enabled: parsed.enabled ?? true,
+      enforce: parsed.enforce ?? false,
       ratio: parsed.ratio ?? DEFAULT_NUDGE_RATIO,
       strongRatio: parsed.strongRatio ?? DEFAULT_NUDGE_STRONG_RATIO,
       minTokens: parsed.minTokens ?? DEFAULT_NUDGE_MIN_TOKENS,
@@ -339,13 +361,14 @@ export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfi
     const agent = payload.agent
     const turnStart = lastTurns.get(agent) !== payload.turn
     const lock = locks.get(agent)
-    if (!config.enabled || turnStart || lock?.settled || rejectedTurns.get(agent.session) === payload.turn) {
+    if (!config.enabled || !config.enforce || turnStart || lock?.settled || rejectedTurns.get(agent.session) === payload.turn) {
       locks.delete(agent)
     }
     if (decision.kind !== 'enter' || payload.signal.aborted) return decision
     lastTurns.set(agent, payload.turn)
     sessionTurns.set(agent.session, payload.turn)
     if (!config.enabled) return decision
+    const generation = lockGeneration
     let pressure: { nudge: boolean; reason: NudgeReason | undefined; tokens: number; window: number | undefined }
     try {
       pressure = await shouldNudge(ctx, agent, payload, config, turnStart)
@@ -354,7 +377,9 @@ export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfi
       return decision
     }
     if (!pressure.nudge) return decision
-    if (turnStart && payload.step === 1 && pressure.reason === 'strong'
+    const current = typeof raw === 'function' ? raw() : raw
+    if (generation === lockGeneration && config.enforce && current.enforce === true && current.enabled !== false
+      && turnStart && payload.step === 1 && pressure.reason === 'strong'
       && ctx.tools.get('compact_targets', agent) !== undefined
       && ctx.tools.get('compact', agent) !== undefined) {
       locks.set(agent, { turn: payload.turn, settled: false })
@@ -383,6 +408,7 @@ export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfi
 
   return () => {
     offStep()
+    offConfig()
     offApproval()
     offResult()
     offGuard()

@@ -20,6 +20,7 @@ export const FIELDS = [
   { field: 'thresholdRatio', kind: 'number', label: 'threshold', hint: 'thresholdHint' },
   { field: 'toolsEnabled', kind: 'switch', label: 'tools', hint: 'toolsHint' },
   { field: 'nudgeEnabled', kind: 'switch', label: 'nudge', hint: 'nudgeHint' },
+  { field: 'nudgeEnforce', kind: 'switch', label: 'enforce', hint: 'enforceHint' },
   { field: 'nudgeRatio', kind: 'number', label: 'ratio', hint: 'ratioHint' },
   { field: 'nudgeStrongRatio', kind: 'number', label: 'strongRatio', hint: 'strongRatioHint' },
   { field: 'nudgeMinTokens', kind: 'number', label: 'minTokens', hint: 'minTokensHint' },
