@@ -189,8 +189,10 @@ test('a read-only deployment still draws the fields and says why', () => {
   assert.match(markup, /type="checkbox"/)
 })
 
-test('the approval hint ends with the exact Full access exemption', () => {
-  assert.match(render(), /“完全权限”档仍无需确认。<\/p>/)
+test('the approval hint explains Full access and ordering limits', () => {
+  const markup = render()
+  assert.match(markup, /“完全权限”档无需确认/)
+  assert.ok(markup.includes('Auto 审查若先执行（包括重载后），仍可能触发'))
 })
 
 test('a zero budget explains unlimited replay and one retry with the default', () => {

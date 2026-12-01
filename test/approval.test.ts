@@ -41,8 +41,10 @@ test('full access keeps its no-prompt contract', () => {
   assert.equal(gateAction(APPROVAL_TOOL, 'never'), 'pass')
 })
 
-test('switching the approval off delegates compact to the rest of the chain', () => {
-  assert.equal(gateAction(APPROVAL_TOOL, 'ask', { approveCompact: live(false) }), 'pass')
+test('switching the approval off lets compact bypass downstream policies', () => {
+  for (const policy of ['ask', 'never', undefined] as const) {
+    assert.equal(gateAction(APPROVAL_TOOL, policy, { approveCompact: live(false) }), 'allow')
+  }
 })
 
 test('other tools are never touched', () => {
@@ -53,10 +55,16 @@ test('other tools are never touched', () => {
 
 test('the switches are read live, so a saved setting applies without remounting', () => {
   let exempt = true
-  const config = { exemptTargets: { get: () => exempt } }
+  let approve = true
+  const config = { exemptTargets: { get: () => exempt }, approveCompact: { get: () => approve } }
   assert.equal(gateAction(EXEMPT_TOOL, 'ask', config), 'allow')
   exempt = false
   assert.equal(gateAction(EXEMPT_TOOL, 'ask', config), 'pass')
+  assert.equal(gateAction(APPROVAL_TOOL, 'ask', config), 'ask')
+  approve = false
+  assert.equal(gateAction(APPROVAL_TOOL, 'ask', config), 'allow')
+  approve = true
+  assert.equal(gateAction(APPROVAL_TOOL, 'ask', config), 'ask')
 })
 
 console.log(`\n${passed} checks passed`)

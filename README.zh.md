@@ -88,12 +88,14 @@ profile patch 无法定位嵌在 agent 预设内部的 entry，而每个会话�
 | `nudgeEnforce` | `false` | 开启后，新一轮开始时达到强提醒阈值则限制工具执行；关闭后仍保留提醒，并解除当前限制。 |
 | `nudgeMinTokens` | `100000` | 低于该绝对 token 底线时不发提醒。 |
 | `nudgeEverySteps` | `10` | 同一 agent 两次提醒之间至少间隔的放行步数。 |
-| `approveCompact` | `true` | 模型执行 `compact` 前请求确认；“完全权限”档仍无需确认。 |
+| `approveCompact` | `true` | 控制模型的 `compact` 工具审批；关闭后跳过下游预执行策略，不影响内置 guard。若 Auto 审查先于该策略执行，仍可能审查。 |
 | `exemptTargets` | `true` | `compact_targets` 跳过下游预执行策略（含自动审查）。 |
 
 ### 审批门槛
 
-`compact` 会用摘要替换保留的历史，因此只要会话的审批策略是交互式的，模型就会先等你确认。这个门槛是 `tools/pre-execute` 最外层的监听器，只看会话的审批策略：“完全权限”（`never`）保持不弹窗的约定，其余 `ask` 档——包括 Auto——都会弹出审批卡。`compact_targets` 则相反地豁免：它只列候选，所以会跳过整条下游链，包括 Auto 审查——否则每次列候选都要把整段保留历史再发一遍。`approveCompact` 与 `exemptTargets` 可以分别关掉这两半。
+开启 `approveCompact` 时，`compact` 会用摘要替换保留的历史，因此只要会话的审批策略是交互式的，模型就会先等你确认。该 `tools/pre-execute` 监听器只看会话的审批策略：“完全权限”（`never`）保持不弹窗的约定，其余 `ask` 档——包括 Auto——都会弹出审批卡。关闭 `approveCompact` 后，`compact` 工具会跳过下游预执行策略，但内置 guard 仍然生效。若 Auto 审查监听器先于该策略执行，仍可能进行审查。该设置只影响 `compact` 工具。`compact_targets` 则相反地豁免：它只列候选，所以会跳过下游链，包括位于其后的 Auto 审查——否则每次列候选都要把整段保留历史再发一遍；这一独立豁免由 `exemptTargets` 控制。
+
+默认的“工作区读写”（`workspace-write`）预设不是 Auto，审批策略为 `ask`：开启 `approveCompact` 时仍会请求确认；关闭后，通常可免确认执行 `compact`，但仍可能被内置 guard 或更早执行的预执行策略阻止。权限预设可由部署配置调整，实际行为以当前会话配置为准。
 
 自动压缩在计费上下文达到**路由模型声明窗口**的 `thresholdRatio` 时触发。这个窗口通常远大于真实会话：原生 DeepSeek 适配器为 `deepseek-flash` 声明 1,048,576 token，`0.8` 就接近 840,000 token。单个会话会先碰到提醒（窗口的 0.2，或 `nudgeMinTokens`），远早于自动压缩；如果希望普通会话也能触发自动压缩，就把 `thresholdRatio` 调低。
 

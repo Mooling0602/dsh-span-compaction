@@ -2,17 +2,15 @@
  * Per-call approval gate for the two compaction tools.
  *
  * `compact` replaces retained conversation history with a summary the model
- * wrote, so under every interactive approval policy the call waits for the
- * user's explicit consent. `compact_targets` only lists candidates and never
- * changes history, so it bypasses the whole downstream pre-execute chain —
- * notably the Auto review reviewer, which would otherwise resend the retained
- * history for every listing.
+ * wrote, so by default interactive approval policies ask for consent. When
+ * confirmation is disabled it bypasses downstream pre-execute policies.
+ * `compact_targets` only lists candidates and never changes history, so it
+ * also bypasses downstream pre-execute listeners by default.
  *
- * The gate is the outermost `tools/pre-execute` listener: returning a decision
- * without calling `next()` vetoes the remaining chain. Whether `compact` asks
- * follows the session's approval policy, so Full access (`never`) keeps its
- * no-prompt contract while every interactive preset (`ask`, including Auto)
- * asks.
+ * Returning a decision without calling `next()` vetoes the remaining chain.
+ * Listeners registered ahead of this gate can still run first, including Auto
+ * review. When confirmation is enabled, Full access (`never`) delegates while
+ * interactive approval policies request consent.
  *
  * @module dsh-span-compaction/approval
  */
@@ -48,7 +46,7 @@ export function gateAction(tool, policy, config = {}) {
     if (tool !== APPROVAL_TOOL)
         return 'pass';
     if (readLive(config.approveCompact) === false)
-        return 'pass';
+        return 'allow';
     return policy === 'never' ? 'pass' : 'ask';
 }
 /** Runtime roots whose gate already runs; one gate per runtime is enough. */
@@ -86,6 +84,9 @@ export function installToolGate(ctx, config = {}) {
         const session = exec.agent?.session;
         if (session === undefined)
             return next();
+        // Exemptions do not depend on the approval service being installed.
+        if (gateAction(exec.name, undefined, config) === 'allow')
+            return { kind: 'allow' };
         const approval = approvalOf(ctx);
         if (approval === undefined)
             return next();

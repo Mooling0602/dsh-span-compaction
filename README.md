@@ -142,7 +142,7 @@ revision-fenced mutation. Leaving the page drops whatever was not saved.
 | `nudgeEnforce` | `false` | Restrict tool execution when a turn opens above the strong threshold. Disabling this leaves reminders enabled and releases an active restriction. |
 | `nudgeMinTokens` | `100000` | Absolute token floor below which no reminder fires. |
 | `nudgeEverySteps` | `10` | Minimum admitted steps between two reminders for one agent. |
-| `approveCompact` | `true` | Ask for consent before the model runs `compact`; Full access never prompts. |
+| `approveCompact` | `true` | Control approval for the model's `compact` tool; when off, skip downstream pre-execute policy, not built-in guards. Auto review may still run if it precedes this policy. |
 | `exemptTargets` | `true` | Let `compact_targets` bypass downstream pre-execute policy, including Auto review. |
 
 Automatic compaction fires when the priced context reaches `thresholdRatio` of
@@ -160,14 +160,16 @@ compaction pass without restarting the entry.
 
 ### Approval gate
 
-`compact` replaces retained history, so under an interactive approval policy the
-model now waits for your consent before the call runs. The gate is the outermost
-`tools/pre-execute` listener and reads the session's approval policy: Full access
+With `approveCompact` enabled, `compact` replaces retained history, so under an interactive approval policy the
+model waits for your consent before the call runs. The `tools/pre-execute` listener
+reads the session's approval policy: Full access
 (`never`) keeps its no-prompt contract, and every `ask` preset — including Auto —
-shows the approval card. `compact_targets` is exempt instead: it only lists
-candidates, so it skips the whole downstream chain, including the Auto review
+shows the approval card. When `approveCompact` is disabled, the `compact` tool skips downstream pre-execute policy, but built-in guards still apply. Auto review may still run if its listener executes before this policy. This setting only affects the `compact` tool. `compact_targets` is exempt instead: it only lists
+candidates, so it skips the downstream chain, including any later Auto review
 request that would otherwise resend the retained history for every listing.
-`approveCompact` and `exemptTargets` turn either half off.
+`exemptTargets` controls that separate exemption.
+
+The default workspace-write preset is not Auto and uses the `ask` approval policy: with `approveCompact` enabled, `compact` still asks for confirmation. With it disabled, `compact` normally runs without confirmation, but built-in guards or earlier pre-execute policies can still block it. Deployments can customize presets, so the current session's configuration governs the actual behavior.
 
 Every stock engine key still applies and can be set in `cordis.patch.yml`:
 

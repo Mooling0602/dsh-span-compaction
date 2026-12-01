@@ -126,8 +126,8 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
       .description('Minimum steps between reminders; context must also grow by at least 2%.')
       .i18n({ zh: '提醒至少间隔的步数；上下文还须增长至少 2%。' }).volatile(),
     approveCompact: z.boolean().default(true)
-      .description('Ask for consent before `compact` runs: the call replaces retained history. Full access keeps its no-prompt contract.')
-      .i18n({ zh: '模型调用 compact 前请求用户确认：该调用会用摘要替换历史；“完全权限”档仍无需确认。' }).volatile(),
+      .description('Ask for consent before the `compact` tool replaces retained history; Full access does not prompt. When off, the `compact` tool skips downstream pre-execute policy, but built-in guards still apply. Auto review may still run if it precedes this policy. This setting only affects the `compact` tool.')
+      .i18n({ zh: '模型的 compact 工具用摘要替换历史前请求确认；“完全权限”档无需确认。关闭后，compact 工具跳过下游预执行策略，但内置 guard 仍然生效。若 Auto 审查先于该策略执行，仍可能审查。该设置只影响 compact 工具。' }).volatile(),
     exemptTargets: z.boolean().default(true)
       .description('Let `compact_targets` bypass downstream pre-execute policy, including Auto review. It only lists candidates.')
       .i18n({ zh: 'compact_targets 跳过下游预执行策略（含自动审查）：它只列出候选范围。' }).volatile(),
