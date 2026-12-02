@@ -31,6 +31,50 @@ export const DEFAULT_NUDGE_STRONG_RATIO = 0.25;
 export const DEFAULT_NUDGE_MIN_TOKENS = 100_000;
 /** Minimum steps between two interval nudges for one agent. */
 export const DEFAULT_NUDGE_EVERY_STEPS = 10;
+const windowRule = z.object({
+    maxWindowTokens: z.number().step(1).min(1).required(),
+    ratio: z.number().min(0.01).max(1).required(),
+    strongRatio: z.number().min(0.01).max(1).required(),
+    minTokens: z.number().step(1).min(0).required(),
+});
+export const nudgeWindowRulesSchema = z.transform(z.array(windowRule).required(), rules => {
+    const limits = new Set();
+    for (const rule of rules) {
+        if (typeof rule.maxWindowTokens !== 'number' || !Number.isSafeInteger(rule.maxWindowTokens) || rule.maxWindowTokens <= 0
+            || typeof rule.minTokens !== 'number' || !Number.isSafeInteger(rule.minTokens) || rule.minTokens < 0
+            || typeof rule.ratio !== 'number' || !Number.isFinite(rule.ratio) || rule.ratio < 0.01 || rule.ratio > 1
+            || typeof rule.strongRatio !== 'number' || !Number.isFinite(rule.strongRatio) || rule.strongRatio < rule.ratio || rule.strongRatio > 1
+            || limits.has(rule.maxWindowTokens))
+            throw new TypeError('Invalid or duplicate nudge window rule');
+        limits.add(rule.maxWindowTokens);
+    }
+    return rules;
+}).default([]);
+// Settings serializes schemas across the Host/Client boundary; transform
+// callbacks cannot survive JSON. Keep the validator on the Host schema and
+// expose only the structural array schema to settings and its clients. Reuse
+// the projection: a new schema gets a new id and would change every revision.
+const windowRulesProjection = z.array(windowRule);
+nudgeWindowRulesSchema.toJSON = function () {
+    windowRulesProjection.meta = { ...this.meta };
+    return windowRulesProjection.toJSON();
+};
+/** Pick the nearest rule within 10% of its window, preferring the larger on ties. */
+export function nudgeConfigForWindow(config, window) {
+    if (window === undefined || !Number.isFinite(window) || window <= 0)
+        return config;
+    const rule = config.windowRules?.reduce((best, candidate) => {
+        const distance = Math.abs(candidate.maxWindowTokens - window);
+        if (distance > candidate.maxWindowTokens / 10)
+            return best;
+        if (best === undefined)
+            return candidate;
+        const bestDistance = Math.abs(best.maxWindowTokens - window);
+        return distance < bestDistance || (distance === bestDistance && candidate.maxWindowTokens > best.maxWindowTokens)
+            ? candidate : best;
+    }, undefined);
+    return rule === undefined ? config : { ...config, ratio: rule.ratio, strongRatio: rule.strongRatio, minTokens: rule.minTokens };
+}
 /** The reading sentence every reminder variant quotes. */
 function pressureReading(facts) {
     const share = facts.window !== undefined && facts.window > 0
@@ -101,6 +145,7 @@ const nudgeConfig = z.object({
     strongRatio: z.number(),
     minTokens: z.number().step(1).min(0),
     everySteps: z.number().step(1).min(1),
+    windowRules: nudgeWindowRulesSchema,
 });
 /** Turn in which a session's user declined a compaction, when there is one. */
 const rejectedTurns = new WeakMap();
@@ -184,10 +229,11 @@ export function nudgePressure(totalTokens, window, step, state, config, burst = 
 async function shouldNudge(ctx, agent, payload, config, turnStart) {
     const measured = ctx.tokenMeter.measure(agent.session);
     const info = await ctx.llm.resolveModelInfo(payload.modelSelection.provider, payload.modelSelection.model, payload.signal);
-    const decision = nudgePressure(measured.totalTokens, info.context?.contextWindow, nextStep(agent), states.get(agent), config, { strongEnabled: rejectedTurns.get(agent.session) !== payload.turn, turnStart });
+    const effective = nudgeConfigForWindow(config, info.context?.contextWindow);
+    const decision = nudgePressure(measured.totalTokens, info.context?.contextWindow, nextStep(agent), states.get(agent), effective, { strongEnabled: rejectedTurns.get(agent.session) !== payload.turn, turnStart });
     if (decision.state !== undefined)
         states.set(agent, decision.state);
-    return { nudge: decision.nudge, reason: decision.reason, tokens: decision.tokens, window: decision.window };
+    return { nudge: decision.nudge, reason: decision.reason, tokens: decision.tokens, window: decision.window, ratio: effective.ratio };
 }
 /**
  * Register the pre-step nudge listener and the approval audit that pauses the
@@ -278,6 +324,7 @@ export function registerNudge(ctx, raw = {}) {
             strongRatio: parsed.strongRatio ?? DEFAULT_NUDGE_STRONG_RATIO,
             minTokens: parsed.minTokens ?? DEFAULT_NUDGE_MIN_TOKENS,
             everySteps: parsed.everySteps ?? DEFAULT_NUDGE_EVERY_STEPS,
+            windowRules: parsed.windowRules,
         };
         const agent = payload.agent;
         const turnStart = lastTurns.get(agent) !== payload.turn;
@@ -309,7 +356,7 @@ export function registerNudge(ctx, raw = {}) {
             && ctx.tools.get('compact', agent) !== undefined) {
             locks.set(agent, { turn: payload.turn, settled: false });
         }
-        const facts = { tokens: pressure.tokens, window: pressure.window, ratio: config.ratio };
+        const facts = { tokens: pressure.tokens, window: pressure.window, ratio: pressure.ratio };
         const text = pressure.reason === 'strong'
             ? buildStrongReminder(facts)
             : pressure.reason === 'turn'

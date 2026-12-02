@@ -23,7 +23,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { LocaleKey } from './locales.ts'
 import { formLabels } from './locales.ts'
-import { FIELDS, type Field } from './fields.ts'
+import { FIELDS, RULE_COLUMNS, RULE_FIELD, readRuleDrafts, type Field } from './fields.ts'
 import type { SpanCardFace, SpanCardState } from './settings-controller.ts'
 
 /** Frame tokens of one official field row, for the row the shared field cannot draw. */
@@ -36,6 +36,16 @@ const STYLE = {
   reset: { border: 'none', background: 'none', padding: 0, font: 'inherit', fontSize: 12, lineHeight: 1.5, color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer' },
   hint: { margin: 0, fontSize: 12, lineHeight: 1.5, color: 'var(--dsw-alias-label-tertiary)' },
   tag: { padding: '0 6px', border: '0.5px solid var(--dsw-alias-border-l2)', borderRadius: 'var(--dsw-radius-sm)', fontSize: 12, lineHeight: '20px', color: 'var(--dsw-alias-label-secondary)' },
+  ruleList: { display: 'flex', flexDirection: 'column', gap: 12, margin: 0, padding: 0, listStyle: 'none' },
+  ruleCard: { minWidth: 0, border: '0.5px solid var(--dsw-alias-border-l4)', borderRadius: 'var(--dsw-radius-lg)', padding: 12 },
+  ruleHead: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 12 },
+  ruleTitle: { fontSize: 14, lineHeight: '22px', color: 'var(--dsw-alias-label-primary)' },
+  ruleGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 160px), 1fr))', gap: '12px 8px' },
+  ruleLabel: { display: 'flex', flexDirection: 'column', minWidth: 0, gap: 6, color: 'var(--dsw-alias-label-tertiary)', fontSize: 12, lineHeight: '18px' },
+  input: { width: '100%', minWidth: 0, boxSizing: 'border-box', height: 32, padding: '0 10px', border: '0.5px solid var(--dsw-alias-border-l4)', borderRadius: 'var(--dsw-radius-md)', background: 'var(--dsw-alias-bg-layer-1)', font: 'inherit', fontSize: 14, lineHeight: '22px', color: 'var(--dsw-alias-label-primary)' },
+  action: { boxSizing: 'border-box', display: 'inline-flex', alignItems: 'center', minHeight: 32, padding: '0 10px', border: '0.5px solid var(--dsw-alias-border-l3)', borderRadius: 'var(--dsw-radius-md)', background: 'transparent', color: 'var(--dsw-alias-label-primary)', font: 'inherit', fontSize: 12, lineHeight: '18px', cursor: 'pointer' },
+  empty: { margin: 0, padding: 12, border: '1px dashed var(--dsw-alias-border-l3)', borderRadius: 'var(--dsw-radius-lg)', color: 'var(--dsw-alias-label-tertiary)', fontSize: 12, lineHeight: '18px' },
+  error: { margin: 0, fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-state-error-primary)' },
 } as const
 
 /** Props the renderer binds for this page: the injected face, the copy, and the surface asked for. */
@@ -133,7 +143,54 @@ export function SpanSettingsPage(props: SpanSettingsProps) {
             onReset={() => { props.resetField(field.field) }}
           />
         ))}
+      <WindowRulesField state={state.nudgeWindowRules} disabled={disabled} t={t}
+        onEdit={text => { props.edit(RULE_FIELD, text) }} onReset={() => { props.resetField(RULE_FIELD) }} />
     </SettingsForm>
+  )
+}
+
+function WindowRulesField(props: {
+  readonly state: SettingsFieldState
+  readonly disabled: boolean
+  readonly t: (key: LocaleKey) => string
+  readonly onEdit: (text: string) => void
+  readonly onReset: () => void
+}) {
+  const { state, disabled, t } = props
+  const rows = readRuleDrafts(state.text)
+  const labels = [t('windowMax'), t('windowRatio'), t('windowStrong'), t('windowMin')]
+  const update = (next: typeof rows) => { props.onEdit(JSON.stringify(next)) }
+  return (
+    <div style={STYLE.field}>
+      <div style={STYLE.head}>
+        <span style={STYLE.labelGroup}><span style={STYLE.label}>{t('windowRules')}</span></span>
+        {state.overridden ? <span style={STYLE.badges}><span style={STYLE.tag}>{t('overridden')}</span>
+          <button type="button" style={STYLE.reset} disabled={disabled} onClick={props.onReset}>{t('reset')}</button></span> : null}
+      </div>
+      <p style={STYLE.hint}>{t('windowRulesHint')}</p>
+      {rows.length === 0 ? <p style={STYLE.empty}>{t('noRules')}</p> : (
+        <ul style={STYLE.ruleList}>{rows.map((row, index) => <li key={index} style={STYLE.ruleCard}>
+          <div style={STYLE.ruleHead}>
+            <span style={STYLE.ruleTitle}>{t('rule')} {index + 1}</span>
+            <button type="button" style={STYLE.action} disabled={disabled} aria-label={`${t('removeRule')} ${index + 1}`}
+              onClick={() => update(rows.filter((_, i) => i !== index))}>{t('removeRule')}</button>
+          </div>
+          <div style={STYLE.ruleGrid}>{RULE_COLUMNS.map((column, columnIndex) => <label key={column} style={STYLE.ruleLabel}>
+            <span>{labels[columnIndex]}</span><input
+              type="number" aria-label={`${labels[columnIndex]} ${index + 1}`} value={row[column] ?? ''}
+              aria-describedby={state.invalid ? 'span-window-rules-error' : undefined}
+              style={STYLE.input}
+              min={column === 'maxWindowTokens' ? 1 : column === 'minTokens' ? 0 : 0.01}
+              max={column === 'ratio' || column === 'strongRatio' ? 1 : undefined}
+              step={column === 'ratio' || column === 'strongRatio' ? 'any' : 1}
+              disabled={disabled} onChange={event => update(rows.map((item, i) => i === index ? { ...item, [column]: event.currentTarget.value } : item))}
+            />
+          </label>)}</div>
+        </li>)}</ul>
+      )}
+      {state.invalid ? <p id="span-window-rules-error" role="alert" style={STYLE.error}>{t('windowRulesInvalid')}</p> : null}
+      <div><button type="button" style={STYLE.action} disabled={disabled} onClick={() => update([...rows, { maxWindowTokens: '', ratio: '', strongRatio: '', minTokens: '' }])}>＋ {t('addRule')}</button></div>
+    </div>
   )
 }
 

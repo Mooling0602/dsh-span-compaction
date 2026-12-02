@@ -28,7 +28,7 @@ import { effectiveBudget, readLive, type LiveValue } from './live-config.ts'
 import type { ResolvedConfig } from '@deepseek-ai/dsh-compaction-basic'
 import { type HooksConfig } from './hooks.ts'
 import type { ApprovalConfig } from './approval.ts'
-import { DEFAULT_NUDGE_EVERY_STEPS, DEFAULT_NUDGE_MIN_TOKENS, DEFAULT_NUDGE_RATIO, DEFAULT_NUDGE_STRONG_RATIO } from './nudge.ts'
+import { DEFAULT_NUDGE_EVERY_STEPS, DEFAULT_NUDGE_MIN_TOKENS, DEFAULT_NUDGE_RATIO, DEFAULT_NUDGE_STRONG_RATIO, nudgeWindowRulesSchema } from './nudge.ts'
 
 /** Default per-pass replay budget, in route-priced tokens. */
 export const DEFAULT_SPAN_BUDGET_TOKENS = 160_000
@@ -122,6 +122,9 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
     nudgeMinTokens: z.number().step(1).min(0).default(DEFAULT_NUDGE_MIN_TOKENS)
       .description('Minimum tokens for a reminder. With an unknown window, twice this count is required.')
       .i18n({ zh: '提醒最低 token 数；模型窗口未知时，需达到该数值的两倍。' }).volatile(),
+    nudgeWindowRules: nudgeWindowRulesSchema
+      .description('Reminder rules match within 10% of the rule window value. The smallest absolute difference wins; ties favor the larger rule value. No match or unknown window uses global settings.')
+      .i18n({ zh: '提醒规则在规则窗口值的 10% 容差内匹配，取绝对差最小者，平局取较大规则值；未匹配或窗口未知时使用全局设置。' }).volatile(),
     nudgeEverySteps: z.number().step(1).min(1).default(DEFAULT_NUDGE_EVERY_STEPS)
       .description('Minimum steps between reminders; context must also grow by at least 2%.')
       .i18n({ zh: '提醒至少间隔的步数；上下文还须增长至少 2%。' }).volatile(),
@@ -157,6 +160,7 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
       nudgeRatio: _nudgeRatio,
       nudgeStrongRatio: _nudgeStrongRatio,
       nudgeMinTokens: _nudgeMinTokens,
+      nudgeWindowRules: _nudgeWindowRules,
       nudgeEverySteps: _nudgeEverySteps,
       approveCompact: _approveCompact,
       exemptTargets: _exemptTargets,

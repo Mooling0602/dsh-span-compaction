@@ -1,5 +1,5 @@
 /**
- * Render the built settings page headlessly and assert what a reader sees.
+ * Bundle the settings page in memory, render it headlessly, and assert what a reader sees.
  *
  * The page must look like an official settings page, so it renders through the
  * shared primitives rather than its own chrome. Those primitives import CSS and
@@ -16,13 +16,14 @@ import { test } from 'node:test'
 import { createElement as h } from 'react'
 import type { ChangeEvent } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { build } from 'esbuild'
 import type { SettingsFieldSpec, SettingsFormShell } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { Translate } from '../src/client/contracts.ts'
 import type { SpanCardState, SpanFieldStates } from '../src/client/settings-controller.ts'
 import type { SpanSettingsProps } from '../src/client/settings-page.tsx'
+import { settingsWindowRulesField } from '../src/client/fields.ts'
 
 type ClientExports = Pick<typeof import('../src/client/index.ts'), 'SpanSettingsPage' | 'zh'>
-type ModuleDefinition = { id: string; factory: (resolve: (id: string) => unknown) => ClientExports }
 type Primitives = typeof import('@deepseek-ai/dsh-client-ui-primitives')
 
 const require = createRequire(import.meta.url)
@@ -57,18 +58,16 @@ const primitives = {
   settingsTextField: fieldSpec,
 }
 
-const loader: { definition?: ModuleDefinition; load(definition: ModuleDefinition): void } = {
-  load(definition) { this.definition = definition },
-}
-Object.defineProperty(globalThis, 'window', { value: { __ModuleLoader__: loader }, configurable: true })
-await import(new URL('../dist/client.js', import.meta.url).href)
-assert.ok(loader.definition, 'bundle did not register a factory')
-const client = loader.definition.factory(id => {
+const compiledClient = await build({ entryPoints: ['src/client/index.ts'], bundle: true, write: false, format: 'cjs', platform: 'browser', jsx: 'automatic', external: ['react', 'react/jsx-runtime', '@deepseek-ai/dsh-client-ui-primitives', '@deepseek-ai/dsh-client-store'] })
+const clientModule = { exports: {} as ClientExports }
+const resolve = (id: string) => {
   if (id === 'react') return require('react')
   if (id === 'react/jsx-runtime') return require('react/jsx-runtime')
   if (id === '@deepseek-ai/dsh-client-ui-primitives') return primitives
   throw new Error(`unexpected require ${id}`)
-})
+}
+new Function('require', 'module', 'exports', compiledClient.outputFiles[0]!.text)(resolve, clientModule, clientModule.exports)
+const client = clientModule.exports
 
 const t: Translate = key => client.zh[key] ?? key
 
@@ -85,6 +84,7 @@ const FIELDS: SpanFieldStates = {
   nudgeEverySteps: { text: '8', overridden: false, invalid: false },
   approveCompact: { text: 'on', overridden: false, invalid: false },
   exemptTargets: { text: 'on', overridden: false, invalid: false },
+  nudgeWindowRules: { text: '[]', overridden: false, invalid: false },
 }
 
 type Overrides = { shell?: Partial<SettingsFormShell>; fields?: Partial<SpanFieldStates> }
@@ -205,4 +205,110 @@ test('a zero budget explains unlimited replay and one retry with the default', (
 test('an invalid draft shows the invalid copy', () => {
   const markup = render({ fields: { spanBudgetTokens: { text: 'abc', overridden: true, invalid: true } } })
   assert.match(markup, /请输入数字；留空表示使用默认值。/)
+})
+
+test('window rules show rows, validation, and read-only controls', () => {
+  const markup = render({ fields: { nudgeWindowRules: { text: '[{"maxWindowTokens":128000,"ratio":0.2,"strongRatio":0.3,"minTokens":100}]', overridden: true, invalid: true } }, shell: { writable: false } })
+  assert.match(markup, /分窗口提醒规则/)
+  assert.match(markup, /规则窗口 token/)
+  assert.match(markup, /不超过规则窗口值的 10%/)
+  assert.match(markup, /value="128000"/)
+  assert.match(markup, /规则窗口值须为不重复的正整数/)
+  assert.match(markup, /disabled=""[^>]*>＋ 添加规则/)
+  assert.match(markup, /删除规则/)
+  assert.match(markup, /<ul[^>]*><li/)
+  assert.doesNotMatch(markup, /<table/)
+  assert.match(markup, /规则 1/)
+  assert.match(markup, /grid-template-columns:repeat\(auto-fit/)
+  assert.match(markup, /aria-label="规则窗口 token 1"/)
+  assert.match(markup, /aria-describedby="span-window-rules-error"/)
+  assert.match(markup, /id="span-window-rules-error" role="alert"/)
+})
+
+test('window rule cards wire add, edit and remove to staged edits', () => {
+  const edits: Array<[string, string]> = []
+  const props = { ...propsFor({ fields: { nudgeWindowRules: { text: '[{"maxWindowTokens":128000,"ratio":0.2,"strongRatio":0.3,"minTokens":100}]', overridden: false, invalid: false } } }), edit: (field: string, text: string) => { edits.push([field, text]) } }
+  type Element = { type: string | ((props: never) => Element); props: { children?: unknown; [key: string]: unknown } }
+  const page = client.SpanSettingsPage(props) as unknown as Element
+  const children = page.props.children as Element[]
+  const editorElement = children[1]!
+  const editor = (editorElement.type as (props: unknown) => Element)(editorElement.props)
+  const descendants = (node: unknown): Element[] => {
+    if (Array.isArray(node)) return node.flatMap(descendants)
+    if (!node || typeof node !== 'object' || !('props' in node)) return []
+    const element = node as Element
+    return [element, ...descendants(element.props.children)]
+  }
+  const nodes = descendants(editor)
+  const input = nodes.find(node => node.type === 'input' && node.props['aria-label'] === '提醒比例 1')!
+  ;(input.props.onChange as (event: unknown) => void)({ currentTarget: { value: '0.4' } })
+  assert.equal(edits[0]?.[0], 'nudgeWindowRules')
+  assert.equal(JSON.parse(edits[0]![1])[0].ratio, '0.4')
+  const remove = nodes.find(node => node.type === 'button' && node.props['aria-label'] === '删除规则 1')!
+  ;(remove.props.onClick as () => void)()
+  assert.deepEqual(JSON.parse(edits[1]![1]), [])
+  const add = nodes.find(node => node.type === 'button' && Array.isArray(node.props.children) && node.props.children.includes('添加规则'))!
+  ;(add.props.onClick as () => void)()
+  assert.equal(JSON.parse(edits[2]![1]).length, 2)
+})
+
+test('window rule conversion accepts empty and valid lists and rejects malformed rules', () => {
+  const spec = settingsWindowRulesField()
+  assert.equal(spec.format(undefined), '[]')
+  assert.deepEqual(spec.parse('[]'), { kind: 'set', value: [] })
+  const row = { maxWindowTokens: '128000', ratio: '0.2', strongRatio: '0.3', minTokens: '0' }
+  assert.deepEqual(spec.parse(JSON.stringify([row])), { kind: 'set', value: [{ maxWindowTokens: 128000, ratio: 0.2, strongRatio: 0.3, minTokens: 0 }] })
+  for (const rows of [
+    [row, row], [{ ...row, maxWindowTokens: '0' }], [{ ...row, maxWindowTokens: '1.5' }],
+    [{ ...row, ratio: '' }], [{ ...row, ratio: '0.009' }], [{ ...row, strongRatio: '0.1' }],
+    [{ ...row, strongRatio: '1.1' }], [{ ...row, minTokens: '-1' }], [{ ...row, minTokens: '1.5' }],
+  ]) assert.equal(spec.parse(JSON.stringify(rows)), undefined)
+  assert.equal(spec.parse('{'), undefined)
+})
+
+test('window rules share atomic save, discard, and revision-fenced failure with scalar fields', async () => {
+  const compiled = await build({
+    entryPoints: ['node_modules/@deepseek-ai/dsh-client-ui-primitives/src/settings-form/form-model.ts'],
+    bundle: true, write: false, format: 'esm', platform: 'node',
+    plugins: [{ name: 'test-store', setup(build) {
+      build.onResolve({ filter: /^@deepseek-ai\/dsh-client-store$/ }, () => ({ path: 'store', namespace: 'test' }))
+      build.onLoad({ filter: /.*/, namespace: 'test' }, () => ({ contents: 'export function createSnapshotStore(value) { return { getSnapshot: () => value, set: next => { value = next }, subscribe: () => () => {} } }', loader: 'js' }))
+    } }],
+  })
+  const source = compiled.outputFiles[0]!.text
+  const { SettingsFormModel, settingsNumberField } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
+  let revision = 4
+  let accept = true
+  let storedRules: unknown[] = []
+  const calls: { ops: unknown; revision: number | undefined }[] = []
+  const scope = {
+    getSnapshot: () => ({ status: 'ready', value: { nudgeWindowRules: storedRules, nudgeRatio: 0.2 }, base: {}, user: {}, writable: true, revision }),
+    subscribe: () => () => {},
+    mutate: async (ops: unknown, expectedRevision: number | undefined) => { calls.push({ ops, revision: expectedRevision }); return accept },
+  }
+  const model = new SettingsFormModel(scope, [settingsWindowRulesField(), settingsNumberField('nudgeRatio')])
+  const actions = model.actions()
+  const rules = [{ maxWindowTokens: 128000, ratio: 0.2, strongRatio: 0.3, minTokens: 0 }]
+  actions.edit('nudgeWindowRules', JSON.stringify(rules))
+  actions.edit('nudgeRatio', '0.4')
+  revision = 5
+  accept = false
+  await model.save()
+  assert.equal(calls[0]?.revision, 4)
+  assert.deepEqual(calls[0]?.ops, [
+    { op: 'set', path: ['nudgeWindowRules'], value: rules },
+    { op: 'set', path: ['nudgeRatio'], value: 0.4 },
+  ])
+  assert.equal(model.shell().failed, true)
+  assert.equal(model.field('nudgeWindowRules').text, JSON.stringify(rules))
+  actions.discard()
+  assert.equal(model.field('nudgeWindowRules').text, '[]')
+  storedRules = rules
+  actions.edit('nudgeWindowRules', '[]')
+  accept = true
+  await model.save()
+  assert.deepEqual(calls[1]?.ops, [{ op: 'set', path: ['nudgeWindowRules'], value: [] }])
+  assert.equal(calls[1]?.revision, 5)
+  assert.equal(model.shell().dirty, false)
+  model.dispose()
 })

@@ -63,6 +63,17 @@ var en = {
   minTokensHint: "Default 100,000. With an unknown context window, twice this count is required.",
   everySteps: "Steps between reminders",
   everyStepsHint: "Default 10. Context must also grow by at least 2%.",
+  windowRules: "Window-specific reminder rules",
+  windowRulesHint: "Default: no rules. Window values must be unique. A rule matches when the absolute difference from the model window is at most 10% of the rule window value. The smallest difference wins; ties favor the larger rule value. If none matches or the window is unknown, the global reminder settings apply.",
+  windowRulesInvalid: "Use unique positive integer window values, ratios from 0.01 to 1, a strong ratio at least as large as the ratio, and non-negative integer minimum tokens.",
+  windowMax: "Rule window tokens",
+  windowRatio: "Ratio",
+  windowStrong: "Strong ratio",
+  windowMin: "Minimum tokens",
+  rule: "Rule",
+  addRule: "Add rule",
+  removeRule: "Remove rule",
+  noRules: "No window-specific rules.",
   approval: "Ask before compacting",
   approvalHint: "Default on. Interactive policies request approval for compact; Full access does not prompt. When off, the plugin skips downstream pre-execute policies for compact. Auto review can still run if it comes first, including after a reload. Built-in guards still apply.",
   targets: "Exempt the candidate list",
@@ -97,6 +108,17 @@ var zh = {
   minTokensHint: "默认 100,000。模型窗口未知时，需达到该数值的两倍。",
   everySteps: "提醒间隔步数",
   everyStepsHint: "默认 10。上下文还须增长至少 2%。",
+  windowRules: "分窗口提醒规则",
+  windowRulesHint: "默认无规则。规则窗口值不得重复；模型窗口与规则窗口值的绝对差不超过规则窗口值的 10% 时匹配。取绝对差最小的规则，平局取较大规则窗口值；未匹配或窗口未知时使用全局提醒设置。",
+  windowRulesInvalid: "规则窗口值须为不重复的正整数；比例须为 0.01 至 1，强提醒比例不得低于提醒比例；最低 token 须为非负整数。",
+  windowMax: "规则窗口 token",
+  windowRatio: "提醒比例",
+  windowStrong: "强提醒比例",
+  windowMin: "最低 token",
+  rule: "规则",
+  addRule: "添加规则",
+  removeRule: "删除规则",
+  noRules: "暂无分窗口规则。",
   approval: "压缩前请求确认",
   approvalHint: "默认开启。交互式策略下 compact 会请求确认；“完全权限”档无需确认。关闭后，插件会为 compact 跳过其后的预执行策略。Auto 审查若先执行（包括重载后），仍可能触发。内置 guard 不受此设置影响。",
   targets: "候选列表免审查",
@@ -140,6 +162,45 @@ var FIELDS = [
   { field: "approveCompact", kind: "switch", label: "approval", hint: "approvalHint" },
   { field: "exemptTargets", kind: "switch", label: "targets", hint: "targetsHint" }
 ];
+var RULE_FIELD = "nudgeWindowRules";
+var RULE_COLUMNS = ["maxWindowTokens", "ratio", "strongRatio", "minTokens"];
+function readRuleDrafts(text) {
+  try {
+    const value = JSON.parse(text);
+    return Array.isArray(value) ? value : [];
+  } catch {
+    return [];
+  }
+}
+function settingsWindowRulesField() {
+  return {
+    field: RULE_FIELD,
+    format: (value) => JSON.stringify(Array.isArray(value) ? value : []),
+    parse: (text) => {
+      let rows;
+      try {
+        rows = JSON.parse(text);
+      } catch {
+        return void 0;
+      }
+      if (!Array.isArray(rows)) return void 0;
+      const seen = /* @__PURE__ */ new Set();
+      const rules = [];
+      for (const row of rows) {
+        if (!row || typeof row !== "object") return void 0;
+        const values = RULE_COLUMNS.map((key) => {
+          const value = row[key];
+          return typeof value === "number" || typeof value === "string" && value.trim() !== "" ? Number(value) : NaN;
+        });
+        const [maxWindowTokens, ratio, strongRatio, minTokens] = values;
+        if (!Number.isSafeInteger(maxWindowTokens) || maxWindowTokens <= 0 || seen.has(maxWindowTokens) || !Number.isFinite(ratio) || ratio < 0.01 || ratio > 1 || !Number.isFinite(strongRatio) || strongRatio < ratio || strongRatio > 1 || !Number.isSafeInteger(minTokens) || minTokens < 0) return void 0;
+        seen.add(maxWindowTokens);
+        rules.push({ maxWindowTokens, ratio, strongRatio, minTokens });
+      }
+      return { kind: "set", value: rules };
+    }
+  };
+}
 function settingsBooleanField(field) {
   return {
     field,
@@ -153,7 +214,7 @@ function settingsBooleanField(field) {
 }
 
 // src/client/settings-controller.ts
-var SPECS = FIELDS.map((field) => field.kind === "switch" ? settingsBooleanField(field.field) : (0, import_dsh_client_ui_primitives.settingsNumberField)(field.field));
+var SPECS = [...FIELDS.map((field) => field.kind === "switch" ? settingsBooleanField(field.field) : (0, import_dsh_client_ui_primitives.settingsNumberField)(field.field)), settingsWindowRulesField()];
 var SpanCardController = class {
   form;
   store;
@@ -172,6 +233,7 @@ var SpanCardController = class {
   projection() {
     const states = {};
     for (const field of FIELDS) states[field.field] = this.form.field(field.field);
+    states[RULE_FIELD] = this.form.field(RULE_FIELD);
     return { ...this.form.shell(), ...states };
   }
   /**
@@ -198,7 +260,17 @@ var STYLE = {
   badges: { display: "inline-flex", alignItems: "center", gap: 8 },
   reset: { border: "none", background: "none", padding: 0, font: "inherit", fontSize: 12, lineHeight: 1.5, color: "var(--dsw-alias-label-secondary)", cursor: "pointer" },
   hint: { margin: 0, fontSize: 12, lineHeight: 1.5, color: "var(--dsw-alias-label-tertiary)" },
-  tag: { padding: "0 6px", border: "0.5px solid var(--dsw-alias-border-l2)", borderRadius: "var(--dsw-radius-sm)", fontSize: 12, lineHeight: "20px", color: "var(--dsw-alias-label-secondary)" }
+  tag: { padding: "0 6px", border: "0.5px solid var(--dsw-alias-border-l2)", borderRadius: "var(--dsw-radius-sm)", fontSize: 12, lineHeight: "20px", color: "var(--dsw-alias-label-secondary)" },
+  ruleList: { display: "flex", flexDirection: "column", gap: 12, margin: 0, padding: 0, listStyle: "none" },
+  ruleCard: { minWidth: 0, border: "0.5px solid var(--dsw-alias-border-l4)", borderRadius: "var(--dsw-radius-lg)", padding: 12 },
+  ruleHead: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 12 },
+  ruleTitle: { fontSize: 14, lineHeight: "22px", color: "var(--dsw-alias-label-primary)" },
+  ruleGrid: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 160px), 1fr))", gap: "12px 8px" },
+  ruleLabel: { display: "flex", flexDirection: "column", minWidth: 0, gap: 6, color: "var(--dsw-alias-label-tertiary)", fontSize: 12, lineHeight: "18px" },
+  input: { width: "100%", minWidth: 0, boxSizing: "border-box", height: 32, padding: "0 10px", border: "0.5px solid var(--dsw-alias-border-l4)", borderRadius: "var(--dsw-radius-md)", background: "var(--dsw-alias-bg-layer-1)", font: "inherit", fontSize: 14, lineHeight: "22px", color: "var(--dsw-alias-label-primary)" },
+  action: { boxSizing: "border-box", display: "inline-flex", alignItems: "center", minHeight: 32, padding: "0 10px", border: "0.5px solid var(--dsw-alias-border-l3)", borderRadius: "var(--dsw-radius-md)", background: "transparent", color: "var(--dsw-alias-label-primary)", font: "inherit", fontSize: 12, lineHeight: "18px", cursor: "pointer" },
+  empty: { margin: 0, padding: 12, border: "1px dashed var(--dsw-alias-border-l3)", borderRadius: "var(--dsw-radius-lg)", color: "var(--dsw-alias-label-tertiary)", fontSize: 12, lineHeight: "18px" },
+  error: { margin: 0, fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-state-error-primary)" }
 };
 function SwitchField(props) {
   return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: STYLE.field, children: [
@@ -226,39 +298,116 @@ function SpanSettingsPage(props) {
   const { t } = props;
   if (props.view === "summary") return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: t("summary") });
   const disabled = !state.writable || state.saving;
-  return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_dsh_client_ui_primitives2.SettingsForm, { labels: formLabels(t), state, onSave: props.save, onDiscard: props.discard, children: FIELDS.map((field) => field.kind === "switch" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-    SwitchField,
-    {
-      label: t(field.label),
-      hint: t(field.hint),
-      state: state[field.field],
-      disabled,
-      overriddenLabel: t("overridden"),
-      resetLabel: t("reset"),
-      onChange: (next) => {
-        props.edit(field.field, next ? "on" : "off");
+  return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_dsh_client_ui_primitives2.SettingsForm, { labels: formLabels(t), state, onSave: props.save, onDiscard: props.discard, children: [
+    FIELDS.map((field) => field.kind === "switch" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+      SwitchField,
+      {
+        label: t(field.label),
+        hint: t(field.hint),
+        state: state[field.field],
+        disabled,
+        overriddenLabel: t("overridden"),
+        resetLabel: t("reset"),
+        onChange: (next) => {
+          props.edit(field.field, next ? "on" : "off");
+        },
+        onReset: () => {
+          props.resetField(field.field);
+        }
       },
-      onReset: () => {
-        props.resetField(field.field);
-      }
-    },
-    field.field
-  ) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-    ValueField,
-    {
-      field,
-      state: state[field.field],
-      t,
-      disabled,
-      onEdit: (text) => {
-        props.edit(field.field, text);
+      field.field
+    ) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+      ValueField,
+      {
+        field,
+        state: state[field.field],
+        t,
+        disabled,
+        onEdit: (text) => {
+          props.edit(field.field, text);
+        },
+        onReset: () => {
+          props.resetField(field.field);
+        }
       },
-      onReset: () => {
-        props.resetField(field.field);
+      field.field
+    )),
+    /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+      WindowRulesField,
+      {
+        state: state.nudgeWindowRules,
+        disabled,
+        t,
+        onEdit: (text) => {
+          props.edit(RULE_FIELD, text);
+        },
+        onReset: () => {
+          props.resetField(RULE_FIELD);
+        }
       }
-    },
-    field.field
-  )) });
+    )
+  ] });
+}
+function WindowRulesField(props) {
+  const { state, disabled, t } = props;
+  const rows = readRuleDrafts(state.text);
+  const labels = [t("windowMax"), t("windowRatio"), t("windowStrong"), t("windowMin")];
+  const update = (next) => {
+    props.onEdit(JSON.stringify(next));
+  };
+  return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: STYLE.field, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: STYLE.head, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { style: STYLE.labelGroup, children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { style: STYLE.label, children: t("windowRules") }) }),
+      state.overridden ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { style: STYLE.badges, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { style: STYLE.tag, children: t("overridden") }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", style: STYLE.reset, disabled, onClick: props.onReset, children: t("reset") })
+      ] }) : null
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { style: STYLE.hint, children: t("windowRulesHint") }),
+    rows.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { style: STYLE.empty, children: t("noRules") }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("ul", { style: STYLE.ruleList, children: rows.map((row, index) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("li", { style: STYLE.ruleCard, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: STYLE.ruleHead, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { style: STYLE.ruleTitle, children: [
+          t("rule"),
+          " ",
+          index + 1
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          "button",
+          {
+            type: "button",
+            style: STYLE.action,
+            disabled,
+            "aria-label": `${t("removeRule")} ${index + 1}`,
+            onClick: () => update(rows.filter((_, i) => i !== index)),
+            children: t("removeRule")
+          }
+        )
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { style: STYLE.ruleGrid, children: RULE_COLUMNS.map((column, columnIndex) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { style: STYLE.ruleLabel, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: labels[columnIndex] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          "input",
+          {
+            type: "number",
+            "aria-label": `${labels[columnIndex]} ${index + 1}`,
+            value: row[column] ?? "",
+            "aria-describedby": state.invalid ? "span-window-rules-error" : void 0,
+            style: STYLE.input,
+            min: column === "maxWindowTokens" ? 1 : column === "minTokens" ? 0 : 0.01,
+            max: column === "ratio" || column === "strongRatio" ? 1 : void 0,
+            step: column === "ratio" || column === "strongRatio" ? "any" : 1,
+            disabled,
+            onChange: (event) => update(rows.map((item, i) => i === index ? { ...item, [column]: event.currentTarget.value } : item))
+          }
+        )
+      ] }, column)) })
+    ] }, index)) }),
+    state.invalid ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { id: "span-window-rules-error", role: "alert", style: STYLE.error, children: t("windowRulesInvalid") }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", { type: "button", style: STYLE.action, disabled, onClick: () => update([...rows, { maxWindowTokens: "", ratio: "", strongRatio: "", minTokens: "" }]), children: [
+      "＋ ",
+      t("addRule")
+    ] }) })
+  ] });
 }
 function ValueField(props) {
   const { t, field } = props;

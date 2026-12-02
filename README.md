@@ -141,9 +141,12 @@ revision-fenced mutation. Leaving the page drops whatever was not saved.
 | `nudgeStrongRatio` | `0.25` | Share of the window from which every step carries a short reminder, and a new turn opens with one. A declined compaction pauses it for the rest of that turn. |
 | `nudgeEnforce` | `false` | Restrict tool execution when a turn opens above the strong threshold. Disabling this leaves reminders enabled and releases an active restriction. |
 | `nudgeMinTokens` | `100000` | Absolute token floor below which no reminder fires. |
+| `nudgeWindowRules` | `[]` | Optional per-window reminder thresholds; an empty list preserves the global settings. |
 | `nudgeEverySteps` | `10` | Minimum admitted steps between two reminders for one agent. |
 | `approveCompact` | `true` | Control approval for the model's `compact` tool; when off, skip downstream pre-execute policy, not built-in guards. Auto review may still run if it precedes this policy. |
 | `exemptTargets` | `true` | Let `compact_targets` bypass downstream pre-execute policy, including Auto review. |
+
+Each `nudgeWindowRules` entry specifies `maxWindowTokens`, `ratio`, `strongRatio`, and `minTokens`. For compatibility, `maxWindowTokens` remains the key for the rule window value; it is not an upper bound. A rule matches when `abs(model window - rule window) / rule window <= 0.1`. Among matching rules, the smallest absolute difference wins, with ties favoring the larger rule window, regardless of list order. Rule window values must be unique positive integers, ratios must be between 0.01 and 1 with `strongRatio` at least `ratio`, and `minTokens` must be a nonnegative integer. If no rule matches or the window is unknown, the global thresholds and the existing unknown-window fallback apply. These rules affect reminders, not automatic compaction.
 
 Automatic compaction fires when the priced context reaches `thresholdRatio` of
 the *routed model's declared* window. That window is often much larger than a

@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
-import { registerNudge } from '../src/nudge.ts'
+import { registerNudge, type NudgeWindowRule } from '../src/nudge.ts'
 import { APPROVAL_TOOL } from '../src/approval.ts'
 
 // These callbacks are driven with the same event shapes as the host, while
@@ -30,7 +30,8 @@ function host(enforceDefault: boolean | null = true) {
   }
   let enabled = true
   let enforce: boolean | undefined = enforceDefault ?? undefined
-  const dispose = registerNudge(ctx as unknown as Context, () => ({ enabled, ...(enforce === undefined ? {} : { enforce }), ratio: 0.2, strongRatio: 0.5, minTokens: 0 }))
+  let windowRules: NudgeWindowRule[] = []
+  const dispose = registerNudge(ctx as unknown as Context, () => ({ enabled, ...(enforce === undefined ? {} : { enforce }), ratio: 0.2, strongRatio: 0.5, minTokens: 0, windowRules }))
   function agent(tokens = 800) { return { session: { tokens } } }
   async function step(a: ReturnType<typeof agent>, turn: number, step = 1) {
     const listener = handlers.get('agent/pre-step')!
@@ -56,11 +57,23 @@ function host(enforceDefault: boolean | null = true) {
     listener(a.session, { type: 'approval/asked', data: { id: 'approval-1', toolName: APPROVAL_TOOL } })
     listener(a.session, { type: 'approval/decided', data: { id: 'approval-1', outcome: 'rejected' } })
   }
-  return { agent, step, denial, denied, result, reject, catalog, dispose, disable: () => { enabled = false }, setEnforce: (value: boolean) => { enforce = value; handlers.get('loader/volatile-update')?.([['nudgeEnforce']]) } }
+  return { agent, step, denial, denied, result, reject, catalog, dispose, setRules: (value: NudgeWindowRule[]) => { windowRules = value }, disable: () => { enabled = false }, setEnforce: (value: boolean) => { enforce = value; handlers.get('loader/volatile-update')?.([['nudgeEnforce']]) } }
 }
 
 const candidates = { targets: [{ start: 1, end: 2 }], ranges: [], totalTokens: 800, compactableTokens: 300, note: '' }
 const empty = { targets: [], ranges: [], totalTokens: 800, compactableTokens: 0, note: '' }
+
+test('updated window rules apply at the next step and change the reported ratio and guard', async () => {
+  const h = host(); const a = h.agent(600)
+  try {
+    h.setRules([{ maxWindowTokens: 1000, ratio: 0.7, strongRatio: 0.8, minTokens: 0 }])
+    assert.equal((await h.step(a, 1)).messages.length, 0)
+    h.setRules([{ maxWindowTokens: 1000, ratio: 0.3, strongRatio: 0.5, minTokens: 0 }])
+    const decision = await h.step(a, 2)
+    assert.match(decision.messages[0].content[0].text, /reminder ratio 30%/)
+    assert.equal(h.denied(a), true)
+  } finally { h.dispose() }
+})
 
 test('strong turn blocks other tools without changing the catalog and allows compaction tools', async () => {
   const h = host(); const a = h.agent()

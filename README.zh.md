@@ -87,9 +87,12 @@ profile patch 无法定位嵌在 agent 预设内部的 entry，而每个会话�
 | `nudgeStrongRatio` | `0.25` | 达到窗口该比例后每一步附带简短提醒，新一轮开始也会提醒一次；拒绝压缩只在当前轮次余下步骤暂停。 |
 | `nudgeEnforce` | `false` | 开启后，新一轮开始时达到强提醒阈值则限制工具执行；关闭后仍保留提醒，并解除当前限制。 |
 | `nudgeMinTokens` | `100000` | 低于该绝对 token 底线时不发提醒。 |
+| `nudgeWindowRules` | `[]` | 可选的分窗口提醒阈值；空列表保留全局设置。 |
 | `nudgeEverySteps` | `10` | 同一 agent 两次提醒之间至少间隔的放行步数。 |
 | `approveCompact` | `true` | 控制模型的 `compact` 工具审批；关闭后跳过下游预执行策略，不影响内置 guard。若 Auto 审查先于该策略执行，仍可能审查。 |
 | `exemptTargets` | `true` | `compact_targets` 跳过下游预执行策略（含自动审查）。 |
+
+`nudgeWindowRules` 的每条规则包含 `maxWindowTokens`、`ratio`、`strongRatio` 和 `minTokens`。为兼容已有配置，规则窗口值仍使用 `maxWindowTokens` 键，但它不再表示上限。当 `abs(模型窗口 - 规则窗口) / 规则窗口 <= 0.1` 时规则匹配；在匹配规则中选绝对差最小者，平局取较大的规则窗口值，不受列表顺序影响。规则窗口值必须是互不重复的正整数；两个比例均为 0.01 到 1，且 `strongRatio` 不小于 `ratio`；`minTokens` 必须是非负整数。没有匹配规则或窗口未知时，继续使用全局阈值及原有的未知窗口回退行为。这些规则只影响提醒，不影响自动压缩。
 
 ### 审批门槛
 

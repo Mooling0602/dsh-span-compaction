@@ -32,6 +32,48 @@ export const FIELDS = [
 /** One control's declaration. */
 export type Field = (typeof FIELDS)[number]
 
+export const RULE_FIELD = 'nudgeWindowRules'
+export const RULE_COLUMNS = ['maxWindowTokens', 'ratio', 'strongRatio', 'minTokens'] as const
+export type RuleColumn = (typeof RULE_COLUMNS)[number]
+export type RuleDraft = Record<RuleColumn, string | number>
+
+/** Preserve incomplete inputs in the draft; only valid rows become Host values. */
+export function readRuleDrafts(text: string): RuleDraft[] {
+  try {
+    const value: unknown = JSON.parse(text)
+    return Array.isArray(value) ? value : []
+  } catch { return [] }
+}
+
+export function settingsWindowRulesField(): SettingsFieldSpec {
+  return {
+    field: RULE_FIELD,
+    format: value => JSON.stringify(Array.isArray(value) ? value : []),
+    parse: text => {
+      let rows: unknown
+      try { rows = JSON.parse(text) } catch { return undefined }
+      if (!Array.isArray(rows)) return undefined
+      const seen = new Set<number>()
+      const rules = []
+      for (const row of rows) {
+        if (!row || typeof row !== 'object') return undefined
+        const values = RULE_COLUMNS.map(key => {
+          const value = (row as Record<string, unknown>)[key]
+          return (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) ? Number(value) : NaN
+        })
+        const [maxWindowTokens, ratio, strongRatio, minTokens] = values as [number, number, number, number]
+        if (!Number.isSafeInteger(maxWindowTokens) || maxWindowTokens <= 0 || seen.has(maxWindowTokens)
+          || !Number.isFinite(ratio) || ratio < 0.01 || ratio > 1
+          || !Number.isFinite(strongRatio) || strongRatio < ratio || strongRatio > 1
+          || !Number.isSafeInteger(minTokens) || minTokens < 0) return undefined
+        seen.add(maxWindowTokens)
+        rules.push({ maxWindowTokens, ratio, strongRatio, minTokens })
+      }
+      return { kind: 'set', value: rules }
+    },
+  }
+}
+
 /**
  * Stage a boolean field as its two-way switch.
  *

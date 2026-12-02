@@ -20,7 +20,7 @@ import {
   type SettingsFormShell,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SettingsFormScope } from '@deepseek-ai/dsh-client-ui-primitives'
-import { FIELDS, settingsBooleanField, type Field } from './fields.ts'
+import { FIELDS, RULE_FIELD, settingsBooleanField, settingsWindowRulesField, type Field } from './fields.ts'
 
 /** The configuration section this page edits, a subset of the served schema by design. */
 export interface SpanSettings {
@@ -33,7 +33,7 @@ export interface SpanSettings {
 }
 
 /** One control's staged state, keyed by its field name. */
-export type SpanFieldStates = { readonly [K in Field['field']]: SettingsFieldState }
+export type SpanFieldStates = { readonly [K in Field['field'] | typeof RULE_FIELD]: SettingsFieldState }
 
 /** What the page renders: the form frame's state plus one state per control. */
 export type SpanCardState = SettingsFormShell & SpanFieldStates
@@ -47,9 +47,9 @@ export interface SpanCardFace extends SettingsFormActions {
 }
 
 /** The specs this page edits, in the order `FIELDS` renders them. */
-const SPECS = FIELDS.map(field => field.kind === 'switch'
+const SPECS = [...FIELDS.map(field => field.kind === 'switch'
   ? settingsBooleanField(field.field)
-  : settingsNumberField(field.field))
+  : settingsNumberField(field.field)), settingsWindowRulesField()]
 
 /** Bridges this bundle's Host entry onto the page's staged form. */
 export class SpanCardController {
@@ -72,6 +72,7 @@ export class SpanCardController {
   private projection(): SpanCardState {
     const states: Record<string, SettingsFieldState> = {}
     for (const field of FIELDS) states[field.field] = this.form.field(field.field)
+    states[RULE_FIELD] = this.form.field(RULE_FIELD)
     return { ...this.form.shell(), ...states } as SpanCardState
   }
 

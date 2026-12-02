@@ -25,6 +25,54 @@ export const FIELDS = [
     { field: 'approveCompact', kind: 'switch', label: 'approval', hint: 'approvalHint' },
     { field: 'exemptTargets', kind: 'switch', label: 'targets', hint: 'targetsHint' },
 ];
+export const RULE_FIELD = 'nudgeWindowRules';
+export const RULE_COLUMNS = ['maxWindowTokens', 'ratio', 'strongRatio', 'minTokens'];
+/** Preserve incomplete inputs in the draft; only valid rows become Host values. */
+export function readRuleDrafts(text) {
+    try {
+        const value = JSON.parse(text);
+        return Array.isArray(value) ? value : [];
+    }
+    catch {
+        return [];
+    }
+}
+export function settingsWindowRulesField() {
+    return {
+        field: RULE_FIELD,
+        format: value => JSON.stringify(Array.isArray(value) ? value : []),
+        parse: text => {
+            let rows;
+            try {
+                rows = JSON.parse(text);
+            }
+            catch {
+                return undefined;
+            }
+            if (!Array.isArray(rows))
+                return undefined;
+            const seen = new Set();
+            const rules = [];
+            for (const row of rows) {
+                if (!row || typeof row !== 'object')
+                    return undefined;
+                const values = RULE_COLUMNS.map(key => {
+                    const value = row[key];
+                    return (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) ? Number(value) : NaN;
+                });
+                const [maxWindowTokens, ratio, strongRatio, minTokens] = values;
+                if (!Number.isSafeInteger(maxWindowTokens) || maxWindowTokens <= 0 || seen.has(maxWindowTokens)
+                    || !Number.isFinite(ratio) || ratio < 0.01 || ratio > 1
+                    || !Number.isFinite(strongRatio) || strongRatio < ratio || strongRatio > 1
+                    || !Number.isSafeInteger(minTokens) || minTokens < 0)
+                    return undefined;
+                seen.add(maxWindowTokens);
+                rules.push({ maxWindowTokens, ratio, strongRatio, minTokens });
+            }
+            return { kind: 'set', value: rules };
+        },
+    };
+}
 /**
  * Stage a boolean field as its two-way switch.
  *

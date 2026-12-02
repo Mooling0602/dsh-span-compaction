@@ -7,6 +7,11 @@ import assert from 'node:assert/strict'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import Engine, { DEFAULT_SPAN_BUDGET_TOKENS } from '../src/engine.ts'
+import z from '@deepseek-ai/schemastery'
+import { volatileForm } from '../node_modules/@deepseek-ai/dsh-settings/lib/types/schema.js'
+
+const distEnginePath = '../dists/engine.js'
+const { default: DistEngine } = await import(distEnginePath) as { default: typeof Engine }
 
 let passed = 0
 function test(name: string, body: () => void) {
@@ -71,6 +76,28 @@ test('the schema preserves zero, defaults an omitted budget, and rejects invalid
   assert.equal(parseConfig({}).spanBudgetTokens.get(), DEFAULT_SPAN_BUDGET_TOKENS)
   for (const spanBudgetTokens of [-1, 0.5]) {
     assert.throws(() => parseConfig({ spanBudgetTokens }), /spanBudgetTokens/)
+  }
+})
+
+test('window rules validate in the live Host schema and its settings projection', () => {
+  const rule = { maxWindowTokens: 1000, ratio: 0.2, strongRatio: 0.5, minTokens: 0 }
+  for (const engine of [Engine, DistEngine]) {
+    const parseConfig = engine.Config as unknown as (input: object) => { nudgeWindowRules: { get(): unknown } }
+    assert.equal(JSON.stringify(engine.Config.toJSON()), JSON.stringify(engine.Config.toJSON()), 'schema serialization must keep settings revisions stable')
+    assert.deepEqual(parseConfig({}).nudgeWindowRules.get(), [])
+    assert.deepEqual(parseConfig({ nudgeWindowRules: [rule] }).nudgeWindowRules.get(), [rule])
+    for (const rules of [[rule, rule], [{ ...rule, strongRatio: 0.1 }]]) {
+      assert.throws(() => parseConfig({ nudgeWindowRules: rules }))
+    }
+    // Exercise the actual DSH projection, then the JSON transport and client reconstruction.
+    const form = volatileForm(engine.Config as never)!
+    const projected = new z(JSON.parse(JSON.stringify(form.toJSON())))
+    assert.equal(projected.dict!.nudgeWindowRules!.type, 'array')
+    assert.deepEqual(projected({ nudgeWindowRules: [rule] }).nudgeWindowRules, [rule])
+    assert.deepEqual(projected({}).nudgeWindowRules, [])
+    assert.throws(() => projected({ nudgeWindowRules: [{ ...rule, ratio: 2 }] }))
+    const completeSchema = new z(JSON.parse(JSON.stringify(engine.Config.toJSON())))
+    assert.equal(completeSchema.dict!.nudgeWindowRules!.type, 'array')
   }
 })
 

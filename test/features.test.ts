@@ -5,7 +5,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { buildReminder, buildStrongReminder, buildTurnReminder, nudgePressure, nextStepCounter } from '../src/nudge.ts'
+import { buildReminder, buildStrongReminder, buildTurnReminder, nudgePressure, nextStepCounter, nudgeConfigForWindow, nudgeWindowRulesSchema } from '../src/nudge.ts'
 import type { NudgeConfig, NudgeState } from '../src/nudge.ts'
 import { planRangeBlocks } from '../src/compress-tool.ts'
 
@@ -38,7 +38,50 @@ const cfg = (over: Partial<Required<NudgeConfig>> = {}): Required<NudgeConfig> =
   strongRatio: 0.25,
   minTokens: 50_000,
   everySteps: 8,
+  windowRules: [],
   ...over,
+})
+
+test('window rules validate all fields and reject duplicates or inverted thresholds', () => {
+  const rule = { maxWindowTokens: 1000, ratio: 0.2, strongRatio: 0.5, minTokens: 0 }
+  assert.deepEqual(nudgeWindowRulesSchema(undefined), [])
+  assert.deepEqual(nudgeWindowRulesSchema([rule]), [rule])
+  for (const invalid of [
+    [rule, rule], [{ ...rule, strongRatio: 0.1 }], [{ ...rule, maxWindowTokens: 0 }],
+    [{ ...rule, maxWindowTokens: 1.5 }], [{ ...rule, minTokens: -1 }],
+    [{ ...rule, minTokens: 0.5 }], [{ ...rule, ratio: 0 }],
+    [{ ...rule, strongRatio: 1.1 }], [{ ...rule, ratio: NaN }],
+    [{ ...rule, minTokens: undefined }],
+  ]) assert.throws(() => nudgeWindowRulesSchema(invalid))
+})
+
+test('window selection uses the nearest rule within ten percent and preserves global fallback', () => {
+  const small = { maxWindowTokens: 1000, ratio: 0.3, strongRatio: 0.4, minTokens: 100 }
+  const large = { maxWindowTokens: 2000, ratio: 0.6, strongRatio: 0.8, minTokens: 200 }
+  const config = cfg({ windowRules: [large, small] })
+  assert.equal(nudgeConfigForWindow(config, 1000).ratio, 0.3)
+  assert.equal(nudgeConfigForWindow(config, 1001).ratio, 0.3)
+  assert.equal(nudgeConfigForWindow(config, 2000).minTokens, 200)
+  for (const window of [undefined, 0, -1, NaN, Infinity, 1101, 2201]) {
+    assert.equal(nudgeConfigForWindow(config, window), config)
+  }
+  for (const window of [900, 1100]) assert.equal(nudgeConfigForWindow(config, window).ratio, 0.3)
+  assert.equal(nudgeConfigForWindow(config, 899), config)
+  assert.equal(nudgeConfigForWindow(config, 2200).ratio, 0.6)
+  const nearby = { ...large, maxWindowTokens: 1200 }
+  for (const rules of [[small, nearby], [nearby, small]]) {
+    const overlapping = cfg({ windowRules: rules })
+    assert.equal(nudgeConfigForWindow(overlapping, 1090).ratio, 0.3)
+    assert.equal(nudgeConfigForWindow(overlapping, 1100).ratio, 0.6)
+    assert.equal(nudgeConfigForWindow(overlapping, 1110).ratio, 0.6)
+  }
+  const terra = cfg({ windowRules: [{ ...small, maxWindowTokens: 512_000 }] })
+  assert.equal(nudgeConfigForWindow(terra, 475_000).ratio, 0.3)
+  const binary = cfg({ windowRules: [{ ...small, maxWindowTokens: 524_288 }] })
+  assert.equal(nudgeConfigForWindow(binary, 475_000).ratio, 0.3)
+  assert.equal(nudgePressure(299, 1000, 1, undefined, nudgeConfigForWindow(config, 1000)).nudge, false)
+  assert.equal(nudgePressure(300, 1000, 1, undefined, nudgeConfigForWindow(config, 1000)).reason, 'interval')
+  assert.equal(nudgePressure(400, 1000, 1, undefined, nudgeConfigForWindow(config, 1000)).reason, 'strong')
 })
 
 test('nudge stays silent below the absolute token floor', () => {

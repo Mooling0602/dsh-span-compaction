@@ -16,7 +16,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { registerCompressTools } from './compress-tool.ts'
-import { registerNudge } from './nudge.ts'
+import { registerNudge, type NudgeWindowRule } from './nudge.ts'
 import { readLive, type LiveValue } from './live-config.ts'
 
 /** Configuration this module reads; every key is a volatile reference. */
@@ -33,6 +33,7 @@ export interface HooksConfig {
   nudgeStrongRatio?: LiveValue<number>
   /** Absolute token floor the reminder waits for. */
   nudgeMinTokens?: LiveValue<number>
+  nudgeWindowRules?: LiveValue<NudgeWindowRule[]>
   /** Admitted steps between two reminders. */
   nudgeEverySteps?: LiveValue<number>
 }
@@ -57,6 +58,7 @@ export function mountHooks(ctx: Context, config: HooksConfig): () => void {
     ratio: readLive(config.nudgeRatio),
     strongRatio: readLive(config.nudgeStrongRatio),
     minTokens: readLive(config.nudgeMinTokens),
+    windowRules: readLive(config.nudgeWindowRules),
     everySteps: readLive(config.nudgeEverySteps),
   }))
   return () => {
