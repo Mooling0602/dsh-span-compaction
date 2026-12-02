@@ -11,6 +11,7 @@
  * Run with `node --test test/client-render.test.ts` after building.
  */
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { test } from 'node:test'
 import { createElement as h } from 'react'
@@ -62,7 +63,9 @@ const loader: { definition?: { id: string; factory: (resolve: (id: string) => un
   load(definition) { this.definition = definition },
 }
 Object.defineProperty(globalThis, 'window', { value: { __ModuleLoader__: loader }, configurable: true })
-await import(new URL('../dist/client.js', import.meta.url).href)
+const bundle = new URL('../dist/client.js', import.meta.url)
+assert.ok(existsSync(bundle), 'the browser half is not built: run npm run build')
+await import(bundle.href)
 assert.ok(loader.definition, 'shipped bundle did not register a factory')
 assert.equal(loader.definition.id, 'dsh-span-compaction')
 const resolve = (id: string) => {

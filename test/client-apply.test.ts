@@ -16,6 +16,7 @@
  * Run with `node --test test/client-apply.test.ts`.
  */
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { test } from 'node:test'
 import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
@@ -37,6 +38,7 @@ interface SlotOptions {
 
 const require = createRequire(import.meta.url)
 const fieldSpec = (field: string): SettingsFieldSpec => ({ field, format: () => '', parse: () => undefined })
+const registeredSpecs: SettingsFieldSpec[][] = []
 
 /** Stub of the shared primitives: enough shape for the page to mount. */
 const primitives = {
@@ -46,10 +48,16 @@ const primitives = {
   settingsNumberField: fieldSpec,
   settingsTextField: fieldSpec,
   SettingsFormModel: class {
+    private readonly specs: SettingsFieldSpec[]
+    constructor(_scope: unknown, specs: SettingsFieldSpec[]) {
+      this.specs = specs
+      registeredSpecs.push(specs)
+    }
     bind<S>(project: () => S): SnapshotStore<S> {
       return { getSnapshot: project, subscribe: () => () => {}, set: () => {}, update: () => {} }
     }
-    field(): SettingsFieldState {
+    field(name: string): SettingsFieldState {
+      assert.ok(this.specs.some(spec => spec.field === name), `plugin card has no field ${name}`)
       return { text: '', overridden: false, invalid: false }
     }
     shell(): SettingsFormShell {
@@ -66,7 +74,9 @@ const loader: { definition?: ModuleDefinition; load(definition: ModuleDefinition
   load(definition) { this.definition = definition },
 }
 Object.defineProperty(globalThis, 'window', { value: { __ModuleLoader__: loader }, configurable: true })
-await import(new URL('../dist/client.js', import.meta.url).href)
+const bundle = new URL('../dist/client.js', import.meta.url)
+assert.ok(existsSync(bundle), 'the browser half is not built: run npm run build')
+await import(bundle.href)
 assert.ok(loader.definition, 'bundle did not register a factory')
 assert.equal(loader.definition.id, 'dsh-span-compaction')
 const client = loader.definition.factory(id => {
@@ -188,6 +198,20 @@ test('the entry receives its copy and its form controller', () => {
   assert.equal(face.hooks.spanCard.getSnapshot().available, true)
   assert.equal(typeof face.edit, 'function')
   assert.equal(typeof face.save, 'function')
+})
+
+test('the shipped controller registers the window rules spec', () => {
+  registeredSpecs.length = 0
+  const options = mount().registered[0]
+  assert.ok(options)
+  const specs = registeredSpecs[0]
+  assert.ok(specs)
+  const rules = specs.filter(spec => spec.field === 'nudgeWindowRules')
+  assert.equal(rules.length, 1)
+  const row = { maxWindowTokens: 128000, ratio: 0.2, strongRatio: 0.3, minTokens: 0 }
+  assert.deepEqual(rules[0]!.parse(JSON.stringify([row])), { kind: 'set', value: [row] })
+  assert.equal(rules[0]!.parse(JSON.stringify([{ ...row, strongRatio: 0.1 }])), undefined)
+  assert.doesNotThrow(() => options.inject().hooks.spanCard.getSnapshot())
 })
 
 test('the page renders from the official primitives, not a bundled copy', () => {
