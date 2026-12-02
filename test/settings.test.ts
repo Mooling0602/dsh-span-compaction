@@ -11,7 +11,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { FIELDS, settingsBooleanField } from '../src/client/fields.ts'
+import { FIELDS, RULE_FIELD, settingsBooleanField } from '../src/client/fields.ts'
 import { en, zh, type LocaleKey } from '../src/client/locales.ts'
 
 let passed = 0
@@ -27,7 +27,7 @@ function test(name: string, body: () => void) {
 }
 
 /** Flat field names the page edits. */
-const NAMES = FIELDS.map(field => field.field)
+const NAMES = [...FIELDS.map(field => field.field), RULE_FIELD]
 
 test('the page declares one control per setting, flat and in order', () => {
   assert.deepEqual(NAMES, [
@@ -42,12 +42,14 @@ test('the page declares one control per setting, flat and in order', () => {
     'nudgeEverySteps',
     'approveCompact',
     'exemptTargets',
+    'nudgeWindowRules',
   ])
   assert.equal(new Set(NAMES).size, NAMES.length)
 })
 
 test('every field has copy in both dictionaries', () => {
-  const keys: LocaleKey[] = ['title', 'overridden', 'reset', 'invalid', 'unavailable', 'readOnly', 'saveFailed', 'save', 'saving']
+  const keys: LocaleKey[] = ['title', 'overridden', 'reset', 'invalid', 'unavailable', 'readOnly', 'saveFailed', 'save', 'saving',
+    'windowRules', 'windowRulesHint', 'windowRulesInvalid', 'windowMax', 'windowRatio', 'windowStrong', 'windowMin', 'rule', 'addRule', 'removeRule', 'noRules']
   for (const field of FIELDS) keys.push(field.label as LocaleKey, field.hint as LocaleKey)
   for (const [language, dictionary] of Object.entries({ en, zh })) {
     for (const key of keys) assert.ok((dictionary[key] ?? '').length > 0, `${language} is missing ${key}`)

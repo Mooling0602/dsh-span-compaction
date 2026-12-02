@@ -1,5 +1,5 @@
 /**
- * Bundle the settings page in memory, render it headlessly, and assert what a reader sees.
+ * Load the shipped settings page, render it headlessly, and assert what a reader sees.
  *
  * The page must look like an official settings page, so it renders through the
  * shared primitives rather than its own chrome. Those primitives import CSS and
@@ -8,7 +8,7 @@
  * the booleans render as switches, and a namespace the Host does not serve says
  * so instead of drawing controls nothing would accept.
  *
- * Run with `node --test test/client-render.test.ts`.
+ * Run with `node --test test/client-render.test.ts` after building.
  */
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
@@ -58,16 +58,20 @@ const primitives = {
   settingsTextField: fieldSpec,
 }
 
-const compiledClient = await build({ entryPoints: ['src/client/index.ts'], bundle: true, write: false, format: 'cjs', platform: 'browser', jsx: 'automatic', external: ['react', 'react/jsx-runtime', '@deepseek-ai/dsh-client-ui-primitives', '@deepseek-ai/dsh-client-store'] })
-const clientModule = { exports: {} as ClientExports }
+const loader: { definition?: { id: string; factory: (resolve: (id: string) => unknown) => ClientExports }; load(definition: NonNullable<typeof loader.definition>): void } = {
+  load(definition) { this.definition = definition },
+}
+Object.defineProperty(globalThis, 'window', { value: { __ModuleLoader__: loader }, configurable: true })
+await import(new URL('../dist/client.js', import.meta.url).href)
+assert.ok(loader.definition, 'shipped bundle did not register a factory')
+assert.equal(loader.definition.id, 'dsh-span-compaction')
 const resolve = (id: string) => {
   if (id === 'react') return require('react')
   if (id === 'react/jsx-runtime') return require('react/jsx-runtime')
   if (id === '@deepseek-ai/dsh-client-ui-primitives') return primitives
   throw new Error(`unexpected require ${id}`)
 }
-new Function('require', 'module', 'exports', compiledClient.outputFiles[0]!.text)(resolve, clientModule, clientModule.exports)
-const client = clientModule.exports
+const client = loader.definition.factory(resolve)
 
 const t: Translate = key => client.zh[key] ?? key
 
@@ -140,7 +144,7 @@ test('every field is drawn with its own copy', () => {
 
 test('numbers render as inputs holding the stored value', () => {
   const markup = render()
-  for (const field of ['spanBudgetTokens', 'thresholdRatio', 'nudgeRatio', 'nudgeMinTokens', 'nudgeEverySteps']) {
+  for (const field of ['spanBudgetTokens', 'thresholdRatio', 'nudgeRatio', 'nudgeStrongRatio', 'nudgeMinTokens', 'nudgeEverySteps']) {
     assert.match(markup, new RegExp(`id="plugin-config-span-${field}"`))
   }
   assert.match(markup, /value="160000"/)

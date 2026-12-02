@@ -192,5 +192,8 @@ test('the entry receives its copy and its form controller', () => {
 
 test('the page renders from the official primitives, not a bundled copy', () => {
   assert.equal(typeof client.SpanSettingsPage, 'function')
-  assert.equal(client.FIELDS.length, 11)
+  assert.deepEqual(client.FIELDS.map(({ field }) => field), [
+    'spanBudgetTokens', 'thresholdRatio', 'toolsEnabled', 'nudgeEnabled', 'nudgeEnforce',
+    'nudgeRatio', 'nudgeStrongRatio', 'nudgeMinTokens', 'nudgeEverySteps', 'approveCompact', 'exemptTargets',
+  ])
 })
