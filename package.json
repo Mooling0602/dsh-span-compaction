@@ -59,7 +59,7 @@
     "build:client": "node scripts/build-client.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "typecheck:test": "tsc -p tsconfig.test.json",
-    "test": "node test/pure.test.ts && node test/approval.test.ts && node test/engine.test.ts && node test/features.test.ts && node test/settings.test.ts && node --test test/nudge-guard.test.ts test/approval-integration.test.ts test/settings-integration.test.ts",
+    "test": "node test/pure.test.ts && node test/approval.test.ts && node test/engine.test.ts && node test/features.test.ts && node test/settings.test.ts && node --test test/candidates.test.ts test/compaction-metrics.test.ts test/compact-metrics-integration.test.ts test/nudge-guard.test.ts test/approval-integration.test.ts test/settings-integration.test.ts",
     "test:client": "node --test test/client-apply.test.ts test/client-render.test.ts",
     "test:smoke": "node --test test/dists-smoke.test.ts",
     "test:ci": "node --test test/ci-discovery.test.ts",

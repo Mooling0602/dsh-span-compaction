@@ -23,13 +23,15 @@ import { readLive, type LiveValue } from './live-config.ts'
 export interface HooksConfig {
   /** Whether the model sees the compaction tools. */
   toolsEnabled?: LiveValue<boolean>
+  currentTurnCandidates?: LiveValue<boolean>
+  currentTurnRetainSteps?: LiveValue<number>
   /** Whether the context-pressure reminder may fire. */
   nudgeEnabled?: LiveValue<boolean>
   /** Whether strong reminders enforce a tool guard at turn start. */
   nudgeEnforce?: LiveValue<boolean>
   /** Context window ratio the reminder waits for. */
   nudgeRatio?: LiveValue<number>
-  /** Share of the window from which every step carries a reminder. */
+  /** Share of the window from which eligible steps use the strong cadence. */
   nudgeStrongRatio?: LiveValue<number>
   /** Absolute token floor the reminder waits for. */
   nudgeMinTokens?: LiveValue<number>
@@ -49,7 +51,10 @@ export interface HooksConfig {
  */
 export function mountHooks(ctx: Context, config: HooksConfig): () => void {
   const toolsEnabled = () => readLive(config.toolsEnabled) !== false
-  const stopTools = registerCompressTools(ctx, toolsEnabled)
+  const stopTools = registerCompressTools(ctx, toolsEnabled, () => ({
+    currentTurnCandidates: readLive(config.currentTurnCandidates) === true,
+    currentTurnRetainSteps: readLive(config.currentTurnRetainSteps),
+  }))
   // A reminder without the tools would point the model at two tools it cannot
   // call, so hiding the tools pauses the reminder instead of leaving it to fire.
   const stopNudge = registerNudge(ctx, () => ({

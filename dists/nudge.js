@@ -4,8 +4,8 @@
  * When the conversation approaches the model's context window, inject a short
  * reminder into the step telling the model it may compact a chosen range with
  * its own summary via `compact_targets` / `compact`. The nudge never compacts
- * anything itself. A strong reminder at turn start guards other tool calls until
- * the compaction attempt settles. This is
+ * anything itself. A strong reminder at turn start briefly guards other tool
+ * calls while the model checks for a safe range. This is
  * the DCP-style counterpart to the automatic engine, which stays enabled as an
  * overflow safety net.
  *
@@ -13,8 +13,8 @@
  * `nudgeRatio`, `nudgeMinTokens`, `nudgeEverySteps` and a pressure delta. The
  * turn cadence fires on the first step of a new turn so the model can compact
  * before starting the task; when that step is already above `nudgeStrongRatio`
- * it uses the strong reminder. The strong cadence repeats on every step once
- * `nudgeStrongRatio` is reached. A user who declines a compaction approval stops
+ * it uses the strong reminder. Above `nudgeStrongRatio`, eligible steps use the
+ * strong cadence subject to cooldown. A user who declines a compaction approval stops
  * the strong cadence only for the rest of that turn: the next turn still opens
  * with its reminder, and the strong cadence resumes while pressure stays high.
  *
@@ -25,7 +25,7 @@ import z from '@deepseek-ai/schemastery';
 import { APPROVAL_TOOL } from "./approval.js";
 /** Fraction of the model context window at which the nudge starts. */
 export const DEFAULT_NUDGE_RATIO = 0.2;
-/** Share of the window from which every step carries a reminder. */
+/** Share of the window from which eligible steps use the strong cadence. */
 export const DEFAULT_NUDGE_STRONG_RATIO = 0.25;
 /** Absolute token floor below which no nudge is emitted. */
 export const DEFAULT_NUDGE_MIN_TOKENS = 100_000;
@@ -102,24 +102,24 @@ export function buildReminder(facts) {
         '- A safe pause is a point where the next step does not depend on the finished history you would replace. If compacting now would interrupt the current work, defer.',
         '- If deferred, revisit at the next safe pause and before sending your final reply. Make one attempt with normal approval when older finished history holds a worthwhile range. Skip it if the user asked you not to retry; if declined, send the final reply without asking again.',
         '- compact_targets gives boundary seqs with token counts; it lists single candidate nodes, not the limit of what may be compacted.',
-        '- Prefer ONE large, contiguous, completed block over many small pieces. Net saving is roughly shadowedTokens minus your summary; a span smaller than its summary is a loss.',
-        '- Keep out: the current turn, unanswered user questions, pending decisions, and anything still needed verbatim. Older finished turns are fair game even while the task continues; checkpoints and injected reminders are already compressed.',
+        '- Prefer ONE large, contiguous, completed block over many small pieces. Compare route-priced estimates of the replaced content and framed checkpoint; shadowedTokens is a heuristic count, not net saving.',
+        '- Keep out: the current request and unfinished work, unanswered user questions, pending decisions, and anything still needed verbatim. Older finished turns are fair game even while the task continues; earlier finished stages of the current turn may also be considered when the tool exposes them. Checkpoints and injected reminders are already compressed.',
         '- Do not wait for a new reminder: check finished history at safe milestones so priced history stays near 10% of the window.',
         '</span-compaction-reminder>',
     ].join('\n');
 }
 /**
- * Build the reminder that repeats on every step above the strong threshold.
+ * Build the reminder for eligible steps above the strong threshold.
  * @param facts - priced tokens, window and ratio at the moment of the nudge.
- * @returns a short reminder that fits every step.
+ * @returns a short strong reminder.
  */
 export function buildStrongReminder(facts) {
     return [
         '<span-compaction-reminder>',
         `Context pressure is high: ${pressureReading(facts)}.`,
-        'At the start of a high-pressure turn, other tools may be blocked until you call compact_targets and attempt compact. If no worthwhile suggested candidates exist, continue normally; the lists are suggestions, not all possible ranges.',
-        'Each step, judge whether a safe cut point exists now. If the next step does not depend on older finished history, compact immediately: call compact_targets, then one compact on the largest finished block with your own summary. Do not wait for the task to end.',
-        '- You should compact this session now, and save unanswered questions, pending tasks or anything you should still remember. You can compact after the present action is done, but do not delay too long.',
+        'At the start of a high-pressure turn, other tools may briefly be blocked while you check compact_targets. Its suggestions are not proof that a range is safe, nor the only possible ranges.',
+        'Judge whether a worthwhile completed block is safe to replace. If so, call compact with verified boundaries and your own summary. Never guess sequence numbers. Keep the current request, unresolved work, unanswered questions, pending decisions, and anything still needed verbatim out of the range.',
+        '- If no safe worthwhile range can be identified, continue the task normally and revisit at a later safe pause.',
         '- If the user declined a compaction or asked you not to retry, ignore this and reply.',
         '</span-compaction-reminder>',
     ].join('\n');
@@ -133,8 +133,8 @@ export function buildTurnReminder(facts) {
     return [
         '<span-compaction-reminder>',
         `A new task starts while context is still large: ${pressureReading(facts)}.`,
-        'Before you begin, if the previous turn finished work and older history holds a worthwhile block, compact first: call compact_targets, then one compact on the largest finished block with your own summary. Do not carry old history into the new task when it can be compacted now.',
-        '- Never compact the current task or anything still in use. If the user declined a compaction or asked you not to retry, start the task normally.',
+        'Before you begin, check whether older history holds a worthwhile completed block: call compact_targets, then compact only if you can identify a safe range with verified boundaries. Suggestions are not proof of semantic safety; never guess sequence numbers.',
+        '- Keep the current request, unfinished work and anything still in use out of the range. If the user declined a compaction or asked you not to retry, start the task normally.',
         '</span-compaction-reminder>',
     ].join('\n');
 }
@@ -154,6 +154,7 @@ const sessionTurns = new WeakMap();
 /** Approval requests for the compaction tool, paired with their session. */
 const pendingCompactAsks = new Map();
 const states = new WeakMap();
+const readings = new WeakMap();
 /**
  * Monotonic admitted-step counter per agent.
  *
@@ -226,11 +227,20 @@ export function nudgePressure(totalTokens, window, step, state, config, burst = 
 /**
  * Resolve model info, price the session and apply the pure nudge decision.
  */
-async function shouldNudge(ctx, agent, payload, config, turnStart) {
+async function shouldNudge(ctx, agent, payload, config, turnStart, checked, stillEnabled) {
     const measured = ctx.tokenMeter.measure(agent.session);
     const info = await ctx.llm.resolveModelInfo(payload.modelSelection.provider, payload.modelSelection.model, payload.signal);
+    if (payload.signal.aborted || !stillEnabled())
+        throw new Error('nudge cancelled');
     const effective = nudgeConfigForWindow(config, info.context?.contextWindow);
-    const decision = nudgePressure(measured.totalTokens, info.context?.contextWindow, nextStep(agent), states.get(agent), effective, { strongEnabled: rejectedTurns.get(agent.session) !== payload.turn, turnStart });
+    const step = nextStep(agent);
+    readings.set(agent, { lastStep: step, lastTokens: measured.totalTokens });
+    const coolingDown = !turnStart && checked !== undefined
+        && (step - checked.lastStep < effective.everySteps || measured.totalTokens < checked.lastTokens * 1.02);
+    const previous = states.get(agent);
+    const baseline = !turnStart && checked !== undefined
+        && (previous === undefined || checked.lastStep >= previous.lastStep) ? checked : previous;
+    const decision = nudgePressure(measured.totalTokens, info.context?.contextWindow, step, baseline, effective, { strongEnabled: !coolingDown && rejectedTurns.get(agent.session) !== payload.turn, turnStart });
     if (decision.state !== undefined)
         states.set(agent, decision.state);
     return { nudge: decision.nudge, reason: decision.reason, tokens: decision.tokens, window: decision.window, ratio: effective.ratio };
@@ -246,10 +256,16 @@ export function registerNudge(ctx, raw = {}) {
     // A settled attempt is released only at the next step, after the entire tool
     // batch has finished. Otherwise a concurrent call could slip past the guard.
     let locks = new WeakMap();
+    // A lookup cannot determine semantic safety. Cool down repeated reminders
+    // until both the step interval and pressure growth justify another check.
+    const checked = new WeakMap();
     let lockGeneration = 0;
+    let enabledGeneration = 0;
     // Loader emits this on the owning fiber after committing volatile references.
     const offConfig = ctx.on('loader/volatile-update', () => {
         const current = typeof raw === 'function' ? raw() : raw;
+        if (current.enabled === false)
+            enabledGeneration++;
         if (current.enabled === false || current.enforce !== true) {
             locks = new WeakMap();
             lockGeneration++;
@@ -271,15 +287,36 @@ export function registerNudge(ctx, raw = {}) {
         // PTC exposes only run_code to the model, so denying it indefinitely would
         // make even the two compaction tools unreachable. Deny this call, but let
         // the next step proceed; never admit arbitrary code through the guard.
+        lock.settled = true;
+        const reading = readings.get(exec.agent);
+        if (reading !== undefined)
+            checked.set(exec.agent, reading);
         if (exec.name === 'run_code') {
-            lock.settled = true;
-            return 'Context pressure: this run_code call was blocked and did not execute, so no candidates were queried and no compaction was performed by this call. Please use run_code to call compact_targets, then call compact based on the result.';
+            return 'Context pressure: this run_code call was blocked and did not execute, so no candidates were queried and no compaction was performed by this call. Please use run_code to call compact_targets, then call compact only if you identify a safe worthwhile range with verified boundaries; otherwise continue normally.';
         }
-        return 'Context pressure: call compact_targets and attempt compact before other tools; if no suggested candidates exist, continue on the next step.';
+        return 'Context pressure: this call was blocked and did not execute. Check compact_targets and compact only if you can identify a safe worthwhile range with verified boundaries; otherwise continue normally. You may retry this call on the next step.';
     });
-    const offResult = ctx.on('tools/result', (exec, result) => {
+    const offResult = ctx.on('tools/result', (exec) => {
         if (exec.agent === undefined)
             return;
+        if (exec.name === 'compact_targets' || exec.name === 'compact') {
+            const previous = readings.get(exec.agent);
+            if (previous !== undefined) {
+                let tokens = previous.lastTokens;
+                if (exec.name === 'compact') {
+                    try {
+                        tokens = ctx.tokenMeter.measure(exec.agent.session).totalTokens;
+                    }
+                    catch { /* keep the last reading */ }
+                }
+                const reading = { ...previous, lastTokens: tokens };
+                // Sibling results and blocked calls in this step must not restore the
+                // pre-compaction pressure after a newer measurement has been recorded.
+                if (exec.name === 'compact')
+                    readings.set(exec.agent, reading);
+                checked.set(exec.agent, reading);
+            }
+        }
         const lock = locks.get(exec.agent);
         if (lock === undefined)
             return;
@@ -287,16 +324,7 @@ export function registerNudge(ctx, raw = {}) {
             lock.settled = true;
         }
         else if (exec.name === 'compact_targets') {
-            if (result.isError) {
-                lock.settled = true;
-            }
-            else {
-                const value = result.value;
-                if (value !== null && typeof value === 'object' && !Array.isArray(value)
-                    && Array.isArray(value.targets) && Array.isArray(value.ranges)
-                    && value.targets.length === 0 && value.ranges.length === 0)
-                    lock.settled = true;
-            }
+            lock.settled = true;
         }
     }, { global: true });
     const offApproval = ctx.on('session/event', (session, event) => {
@@ -328,6 +356,8 @@ export function registerNudge(ctx, raw = {}) {
         };
         const agent = payload.agent;
         const turnStart = lastTurns.get(agent) !== payload.turn;
+        if (turnStart)
+            checked.delete(agent);
         const lock = locks.get(agent);
         if (!config.enabled || !config.enforce || turnStart || lock?.settled || rejectedTurns.get(agent.session) === payload.turn) {
             locks.delete(agent);
@@ -339,15 +369,18 @@ export function registerNudge(ctx, raw = {}) {
         if (!config.enabled)
             return decision;
         const generation = lockGeneration;
+        const enabledAtStart = enabledGeneration;
+        const stillEnabled = () => enabledGeneration === enabledAtStart
+            && (typeof raw === 'function' ? raw() : raw).enabled !== false;
         let pressure;
         try {
-            pressure = await shouldNudge(ctx, agent, payload, config, turnStart);
+            pressure = await shouldNudge(ctx, agent, payload, config, turnStart, checked.get(agent), stillEnabled);
         }
         catch {
             // Never break a step because the nudge could not price the model.
             return decision;
         }
-        if (!pressure.nudge)
+        if (!pressure.nudge || payload.signal.aborted || !stillEnabled())
             return decision;
         const current = typeof raw === 'function' ? raw() : raw;
         if (generation === lockGeneration && config.enforce && current.enforce === true && current.enabled !== false
@@ -377,6 +410,7 @@ export function registerNudge(ctx, raw = {}) {
         return { ...decision, messages: [...decision.messages, reminder] };
     }, { global: true });
     return () => {
+        enabledGeneration++;
         offStep();
         offConfig();
         offApproval();

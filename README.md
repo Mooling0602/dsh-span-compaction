@@ -103,7 +103,7 @@ Two tools are registered globally by the shallowest plugin entry:
 
 | Tool | Purpose |
 | --- | --- |
-| `compact_targets` | Report the session's total price plus two views of the finished history: `ranges` are ready-made contiguous blocks that together cover it (start/end, node count, priced tokens), and `targets` are the 40 largest single safe cut points. `compactableTokens` is the honest priced total of that history; the current turn is excluded from both lists. Neither list is the limit: `compact` accepts any balanced range. |
+| `compact_targets` | Report total context and suggested structurally balanced ranges and single nodes from earlier turns. When enabled, separate current-turn suggestions cover older steps while retaining the user request and recent steps. Suggestions are not a semantic safety guarantee; `compact` accepts other balanced ranges too. |
 | `compact` | Commit any chosen range using a summary the model writes in the `summary` argument, via the native compaction transaction. One large completed block beats many small nodes; a span smaller than its summary is a net loss. |
 
 The model-written summary is fed to `BasicCompactionEngine.summarize()` through a
@@ -113,13 +113,11 @@ issued just to condense history. This is what avoids the oversized-summary
 request that fails on strict proxies. The automatic engine and `/compact` are
 unchanged; the model-driven path simply adds a second, model-controlled way in.
 
-`shadowedTokens` in the tool result is the **gross** price of the replaced span.
-The summary is written back into the surface, so the net reduction is that price
-minus the summary itself. Compacting a few thousand priced tokens with a long
-summary can move the session total by only a percent; pick a span that is much
-larger than the summary you can write for it.
+`shadowedTokens` is a legacy **heuristic** estimate of replaced content, not the actual bill or net saving. Route-priced estimates and the replacement checkpoint estimate are reported separately when available; their difference estimates the reduction in surface content, not necessarily the change in the next request's total price. Summary size, fixed context, token-meter anchoring and concurrent changes can affect observed totals.
 
-A pre-step nudge (`<span-compaction-reminder>`) quotes the context reading once priced context crosses `nudgeRatio` of the model window **and** `nudgeMinTokens`. It asks the model to compact at a safe pause — a point where the next step does not depend on older finished history — instead of waiting for the task to end, and while the model defers it repeats at `nudgeEverySteps` with a pressure-delta guard. A new turn that opens above the threshold gets one reminder immediately — the strong reminder when it is already at `nudgeStrongRatio` — so the model can compact before starting the task, and from `nudgeStrongRatio` of the window every step carries a short reminder. The nudge never runs compaction itself. When `nudgeEnforce` is enabled and a new turn starts above the strong threshold, tool execution is temporarily restricted to `compact_targets` and `compact` without changing the tool list; crossing the threshold mid-turn does not start the restriction. The guard releases on the next step after a compaction attempt, a candidate lookup failure or an empty suggestion list. In the `run_code` transport, its first call is denied and the guard releases on the next step because otherwise the compaction tools would be unreachable; this is a fail-open fallback, not enforcement for that mode. A user who declines a compaction approval releases the guard and pauses the strong cadence for the rest of that turn only; a refusal expressed only in natural language does not reliably release the guard automatically. The next turn still opens with its reminder, and the strong cadence resumes while pressure stays above the threshold. Steps count across turns even though each turn's step numbering restarts at 1.
+By default, candidates exclude the current turn. Set `currentTurnCandidates: true` to also list structurally balanced earlier current-turn work, while retaining the current user request and the most recent `currentTurnRetainSteps` steps. A balanced cut is not evidence that the work is complete or semantically safe to summarize: the model must preserve unresolved work, pending decisions, and everything still needed verbatim. These are suggestions, not a semantic guard on the `compact` tool.
+
+A pre-step nudge (`<span-compaction-reminder>`) quotes the context reading once priced context crosses `nudgeRatio` of the model window **and** `nudgeMinTokens`. It asks the model to compact at a safe pause — a point where the next step does not depend on older finished history — instead of waiting for the task to end, and while the model defers it repeats at `nudgeEverySteps` with a pressure-delta guard. A new turn that opens above the threshold gets one reminder immediately — the strong reminder when it is already at `nudgeStrongRatio` — so the model can compact before starting the task, and from `nudgeStrongRatio` of the window steps normally carry a short reminder. The nudge never runs compaction itself. When `nudgeEnforce` is enabled and a new turn starts above the strong threshold, tool execution is temporarily restricted to `compact_targets` and `compact` without changing the tool list; crossing the threshold mid-turn does not start the restriction. The guard releases on the next step after a compaction attempt, any candidate lookup, or the first blocked non-compaction tool call; it does not guarantee a compaction attempt. A lookup, compaction result or blocked call starts a cooldown: the next reminder waits for both `nudgeEverySteps` steps and 2% growth from that check; a new turn resets the cooldown. In the `run_code` transport, its first call is denied and the guard releases on the next step because otherwise the compaction tools would be unreachable; this is a fail-open fallback, not enforcement for that mode. A user who declines a compaction approval releases the guard and pauses the strong cadence for the rest of that turn only; a refusal expressed only in natural language does not reliably release the guard automatically. The next turn still opens with its reminder, and the strong cadence resumes while pressure stays above the threshold. Steps count across turns even though each turn's step numbering restarts at 1.
 
 ## Configuration
 
@@ -136,9 +134,11 @@ revision-fenced mutation. Leaving the page drops whatever was not saved.
 | `spanBudgetTokens` | `160000` | Replay budget in route-priced tokens per automatic pass. Set `0` to disable this budget. |
 | `thresholdRatio` | `0.8` | Share of the routed model's context window at which a step-boundary automatic compaction runs. |
 | `toolsEnabled` | `true` | Register the `compact_targets` / `compact` tools. |
+| `currentTurnCandidates` | `false` | Also suggest structurally balanced earlier parts of the current turn. The model still judges semantic safety. |
+| `currentTurnRetainSteps` | `3` | Number of recent current-turn steps excluded from those suggestions; minimum 1. |
 | `nudgeEnabled` | `true` | Inject the context-pressure reminder. |
 | `nudgeRatio` | `0.2` | Fraction of the model window that starts the reminder. |
-| `nudgeStrongRatio` | `0.25` | Share of the window from which every step carries a short reminder, and a new turn opens with one. A declined compaction pauses it for the rest of that turn. |
+| `nudgeStrongRatio` | `0.25` | Share of the window from which steps carry a short strong reminder, subject to the candidate-check cooldown; a declined compaction pauses it for the rest of that turn. |
 | `nudgeEnforce` | `false` | Restrict tool execution when a turn opens above the strong threshold. Disabling this leaves reminders enabled and releases an active restriction. |
 | `nudgeMinTokens` | `100000` | Absolute token floor below which no reminder fires. |
 | `nudgeWindowRules` | `[]` | Optional per-window reminder thresholds; an empty list preserves the global settings. |
@@ -204,8 +204,7 @@ Three limits are worth knowing:
 - A reminder needs both `nudgeRatio` of the window and `nudgeMinTokens`; with an
   unknown window it needs twice `nudgeMinTokens`. A new turn that opens above it
   gets one reminder immediately (the strong reminder once above
-  `nudgeStrongRatio`), and at `nudgeStrongRatio` every step carries a short one. Otherwise it waits `nudgeEverySteps` admitted steps and at least 2%
-  growth. A declined compaction pauses the strong cadence for the rest of that
+  `nudgeStrongRatio`), and at `nudgeStrongRatio` steps normally carry a short one. After a lookup, compaction result or blocked call, reminders wait `nudgeEverySteps` admitted steps and at least 2% growth; below the strong threshold the same interval and growth rule applies. A declined compaction pauses the strong cadence for the rest of that
   turn only; turn-start reminders and later turns still fire. Steps are counted
   across turns, so a turn boundary cannot suppress the next reminder.
 

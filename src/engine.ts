@@ -107,18 +107,24 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
     toolsEnabled: z.boolean().default(true)
       .description('Model compaction tools. Turning these off does not disable automatic compaction or /compact.')
       .i18n({ zh: '模型压缩工具：关闭后不影响自动压缩兜底或 /compact。' }).volatile(),
+    currentTurnCandidates: z.boolean().default(false)
+      .description('Offer structurally balanced earlier current-turn spans separately; semantic safety remains the model’s responsibility.')
+      .i18n({ zh: '单独提供当前轮次较早的结构平衡候选；语义安全仍由模型判断。' }).volatile(),
+    currentTurnRetainSteps: z.number().step(1).min(1).default(3)
+      .description('Keep at least this many recent step starts out of current-turn candidates.')
+      .i18n({ zh: '当前轮次候选至少保留的最近步数。' }).volatile(),
     nudgeEnabled: z.boolean().default(true)
       .description('Context-pressure reminder. Only reminds the model; never runs compaction by itself.')
       .i18n({ zh: '上下文压力提醒：只提醒模型，不会自行执行压缩；模型工具关闭时暂停提醒。' }).volatile(),
     nudgeEnforce: z.boolean().default(false)
-      .description('Block other tools at the start of a high-pressure turn until a compaction attempt settles. Turning this off keeps the reminders and approvals.')
-      .i18n({ zh: '强提醒时在新轮次开始拦截其他工具，直到压缩尝试结束；关闭后仍保留提醒和审批。' }).volatile(),
+      .description('At the start of a high-pressure turn, briefly block other tools; the guard releases on the next step after a candidate lookup, compaction result, or first blocked tool. Turning this off keeps reminders and approvals.')
+      .i18n({ zh: '强提醒时在新轮次开始短暂拦截其他工具；查询候选结束、压缩结束或首次拦截其他工具后，下一步解除。关闭后仍保留提醒和审批。' }).volatile(),
     nudgeRatio: z.number().min(0.01).max(1).default(DEFAULT_NUDGE_RATIO)
       .description('Context window ratio (0.01–1). Both this ratio and the token floor must be reached.')
       .i18n({ zh: '上下文窗口占比（0.01–1）：需同时达到此比例和最低 token 数。' }).volatile(),
     nudgeStrongRatio: z.number().min(0.01).max(1).default(DEFAULT_NUDGE_STRONG_RATIO)
-      .description('Strong reminder threshold (0.01–1): at this share of the window every step carries a short reminder, and a new turn starts with one. A declined compaction pauses it for the rest of that turn only.')
-      .i18n({ zh: '强提醒阈值（0.01–1）：达到窗口该比例后每一步都附带简短提醒，新一轮开始时也会提醒；用户拒绝压缩只暂停当前轮次的强提醒。' }).volatile(),
+      .description('Strong reminder threshold (0.01–1): at this share of the window, new turns and eligible steps carry a reminder. Candidate lookups, compaction results or blocked tools trigger a cooldown; a declined compaction pauses it for that turn.')
+      .i18n({ zh: '强提醒阈值（0.01–1）：达到窗口该比例后，新轮次及符合条件的步骤附带提醒；查询候选、压缩结束或拦截工具后进入冷却，用户拒绝压缩则暂停当前轮次的强提醒。' }).volatile(),
     nudgeMinTokens: z.number().step(1).min(0).default(DEFAULT_NUDGE_MIN_TOKENS)
       .description('Minimum tokens for a reminder. With an unknown window, twice this count is required.')
       .i18n({ zh: '提醒最低 token 数；模型窗口未知时，需达到该数值的两倍。' }).volatile(),
@@ -155,6 +161,8 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
       thresholdRatio: thresholdRatioLive,
       takeoverPresets: _takeoverPresets,
       toolsEnabled: _toolsEnabled,
+      currentTurnCandidates: _currentTurnCandidates,
+      currentTurnRetainSteps: _currentTurnRetainSteps,
       nudgeEnabled: _nudgeEnabled,
       nudgeEnforce: _nudgeEnforce,
       nudgeRatio: _nudgeRatio,

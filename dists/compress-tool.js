@@ -17,6 +17,7 @@ import { deriveEventMessage } from '@deepseek-ai/dsh-session';
 import { toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction';
 import * as toolRuntime from '@deepseek-ai/dsh-tools';
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { measureCompaction } from "./compaction-metrics.js";
 /** Maximum characters of a node's text preview shown to the model. */
 const PREVIEW_CHARS = 160;
 /** Maximum number of single-node cut points returned in one call. */
@@ -48,6 +49,8 @@ const targetsOutput = {
         properties: {
             targets: { type: 'array', items: spanSchema, required: true },
             ranges: { type: 'array', items: spanSchema, required: true },
+            currentTurnTargets: { type: 'array', items: spanSchema, required: true },
+            currentTurnRanges: { type: 'array', items: spanSchema, required: true },
             totalTokens: { type: 'number', required: true },
             compactableTokens: { type: 'number', required: true },
             note: { type: 'string', required: true },
@@ -65,6 +68,9 @@ const compactOutput = {
             end: { type: 'number', required: true },
             shadowedNodes: { type: 'number', required: true },
             shadowedTokens: { type: 'number', required: true },
+            replacedRouteTokens: { type: 'number' },
+            checkpointTokens: { type: 'number' },
+            netEstimatedTokensSaved: { type: 'number' },
             message: { type: 'string', required: true },
         },
     },
@@ -192,31 +198,30 @@ function spanTokens(prefix, from, to) {
     return prefix[to] - (from > 0 ? prefix[from - 1] : 0);
 }
 /**
- * Choose the ready-made range blocks over the finished surface.
+ * Choose ready-made range blocks over a surface segment.
  *
  * Block size is a suggestion: the model writes the summary and nothing is
- * replayed, so the replay budget does not apply here. The last slot absorbs the
- * remainder so the ranges cover the history.
+ * replayed, so the replay budget does not apply here. With multiple slots, each
+ * block aims for a share of the supplied mass; the last slot uses the last
+ * balanced end. Unbalanced edges and gaps can leave parts uncovered, and an
+ * individual block can be smaller than the minimum.
  *
- * A compaction checkpoint keeps the seq of the event that wrote it, so a block
- * that begins at one carries a newer seq than the retained tail that follows.
- * Such a block cannot be expressed as one `start..end` interval — a seq range
- * would either exclude the checkpoint or swallow the tail — so it is left out of
- * `ranges`; `targets` still offers the checkpoint alone.
+ * Seq values identify endpoints; their numeric order is irrelevant. Native
+ * compaction resolves both on the surface and selects the intervening nodes.
  *
  * @param nodes - surface nodes in head-to-tail order.
  * @param canStart - surface indices whose leading cut is balanced.
  * @param canEnd - one flag per surface index whose trailing cut is balanced.
  * @param lastIndex - last surface index that may end a block.
- * @param compactableTokens - priced tokens of the finished history.
+ * @param compactableTokens - priced tokens used to size and gate the plan.
  * @param mass - priced tokens between two surface indices, inclusive.
- * @param maxRanges - most blocks to emit.
- * @param minRangeTokens - smallest block worth offering.
+ * @param maxRanges - maximum blocks to emit; one selects the widest balanced block.
+ * @param minRangeTokens - minimum supplied mass needed to plan blocks.
  * @returns the blocks, in surface order.
  */
 export function planRangeBlocks(nodes, canStart, canEnd, lastIndex, compactableTokens, mass, maxRanges = MAX_RANGES, minRangeTokens = MIN_RANGE_TOKENS) {
     const blocks = [];
-    if (canStart.length < 2 || compactableTokens < minRangeTokens)
+    if (canStart.length === 0 || compactableTokens < minRangeTokens || maxRanges < 1 || lastIndex >= nodes.length)
         return blocks;
     const lastBalancedEnd = (from) => {
         for (let index = lastIndex; index >= from; index -= 1) {
@@ -243,9 +248,7 @@ export function planRangeBlocks(nodes, canStart, canEnd, lastIndex, compactableT
             if (endIndex < 0)
                 endIndex = lastBalancedEnd(startIndex);
         }
-        if (endIndex < startIndex || nodes[startIndex].seq > nodes[endIndex].seq) {
-            // A checkpoint head: start the next block at the next balanced point
-            // instead of emitting an interval whose end seq is lower than its start.
+        if (endIndex < startIndex) {
             if (cursor >= canStart.length)
                 break;
             startIndex = canStart[cursor];
@@ -263,37 +266,36 @@ export function planRangeBlocks(nodes, canStart, canEnd, lastIndex, compactableT
     return blocks;
 }
 /**
- * Build the priced, compactable span offers for one session.
- *
- * Two complementary views are returned: `ranges` are ready-made contiguous
- * blocks that together cover the finished history (best net saving per call),
- * and `targets` are the largest single cut points, for reaching into history
- * the ranges do not already cover. The current turn is excluded from both.
- *
+ * Build priced, structurally balanced span offers for one session.
+ * Earlier history gets at most one range and single-node targets; optional
+ * current-turn candidates cover eligible earlier completed steps separately.
+ * These offers are not exhaustive or a guarantee of semantic safety.
  * @param ctx - plugin context supplying the token meter.
  * @param session - session whose surface is inspected.
+ * @param options - current-turn candidate settings.
  * @returns the target value for the model.
  */
-export function buildTargets(ctx, session) {
+export function buildTargets(ctx, session, options = {}) {
     const measurement = ctx.tokenMeter.measure(session);
     const nodes = measurement.nodes;
     const turnStart = currentTurnStart(session);
-    // Everything before the current turn's `turn/start` marker is finished
-    // history. Surface order is positional, not seq order (a compaction inserts a
-    // fresh high-seq node where the replaced range used to be), so the boundary is
-    // found by walking the tail back over the nodes the turn appended.
+    // Surface order is positional, not seq order: a compaction can insert a
+    // fresh high-seq checkpoint into old history. Find the first current-turn
+    // node, ignoring those checkpoints, to mark the end of finished history.
     let finished = 1;
     if (turnStart === undefined) {
         finished = nodes.length;
     }
     else {
         const marker = turnStart;
-        for (let index = nodes.length - 1; index >= 1; index -= 1) {
-            if (nodes[index].seq > marker)
-                continue;
-            finished = index + 1;
-            break;
-        }
+        const firstCurrent = nodes.findIndex((node, index) => {
+            if (index === 0 || node.seq <= marker)
+                return false;
+            const event = session.eventAt(node.seq);
+            // A new checkpoint may have replaced old history during this turn.
+            return !(event?.type === 'user/message' && event.data.source?.kind === 'compact-checkpoint');
+        });
+        finished = firstCurrent < 0 ? nodes.length : firstCurrent;
     }
     const prefix = [];
     let running = 0;
@@ -315,8 +317,8 @@ export function buildTargets(ctx, session) {
         if (safeBalancedAfter(session, node.seq))
             canEnd[index] = 1;
     }
-    const targets = canStart
-        .filter(index => canEnd[index] === 1 && nodes[index].tokens >= MIN_TARGET_TOKENS)
+    const makeTargets = (starts, ends) => starts
+        .filter(index => ends[index] === 1 && nodes[index].tokens >= MIN_TARGET_TOKENS)
         .sort((left, right) => nodes[right].tokens - nodes[left].tokens)
         .slice(0, MAX_TARGETS)
         .sort((left, right) => left - right)
@@ -327,26 +329,108 @@ export function buildTargets(ctx, session) {
         nodes: 1,
         preview: previewNode(session, nodes[index].seq),
     }));
-    const ranges = planRangeBlocks(nodes, canStart, canEnd, finished - 1, compactableTokens, (from, to) => spanTokens(prefix, from, to)).map(block => ({
+    const makeRanges = (starts, ends, last, tokens) => planRangeBlocks(nodes, starts, ends, last, tokens, (from, to) => spanTokens(prefix, from, to), 1).filter(block => spanTokens(prefix, block.from, block.to) >= MIN_RANGE_TOKENS).map(block => ({
         start: nodes[block.from].seq,
         end: nodes[block.to].seq,
         tokens: spanTokens(prefix, block.from, block.to),
         nodes: block.to - block.from + 1,
         preview: previewNode(session, nodes[block.from].seq),
     }));
+    const targets = makeTargets(canStart, canEnd);
+    const ranges = makeRanges(canStart, canEnd, finished - 1, compactableTokens);
+    const currentTurnTargets = [];
+    const currentTurnRanges = [];
+    if (options.currentTurnCandidates && turnStart !== undefined) {
+        const stepStarts = [];
+        const closedSteps = [];
+        let openStep;
+        for (let seq = turnStart + 1; seq < session.seq; seq += 1) {
+            const event = session.eventAt(seq);
+            if (event?.type === 'step/start') {
+                stepStarts.push(seq);
+                openStep = seq;
+            }
+            else if (event?.type === 'step/end' && openStep !== undefined) {
+                closedSteps.push({ start: openStep, end: seq });
+                openStep = undefined;
+            }
+        }
+        const requested = options.currentTurnRetainSteps;
+        const retain = typeof requested === 'number' && Number.isSafeInteger(requested) && requested >= 1 ? requested : 3;
+        const cutoff = stepStarts.length > retain ? stepStarts[stepStarts.length - retain] : undefined;
+        if (cutoff !== undefined && stepStarts[0] !== undefined) {
+            const inClosedStep = (seq) => {
+                let low = 0;
+                let high = closedSteps.length;
+                while (low < high) {
+                    const middle = (low + high) >>> 1;
+                    if (closedSteps[middle].start < seq)
+                        low = middle + 1;
+                    else
+                        high = middle;
+                }
+                const step = closedSteps[low - 1];
+                return step !== undefined && seq < step.end && step.end < cutoff;
+            };
+            // Only assistant messages, tool results and this plugin's tagged nudges are
+            // eligible. Instructions and unknown message kinds split blocks.
+            // Require a known first step and a known recent-step cutoff, otherwise fail closed.
+            let starts = [];
+            const ends = new Uint8Array(nodes.length);
+            let mass = 0;
+            let last = -1;
+            const flush = () => {
+                if (last < 0)
+                    return;
+                currentTurnTargets.push(...makeTargets(starts, ends));
+                currentTurnRanges.push(...makeRanges(starts, ends, last, mass));
+                starts = [];
+                mass = 0;
+                last = -1;
+            };
+            for (let index = finished; index < nodes.length; index += 1) {
+                const node = nodes[index];
+                const seq = node.seq;
+                const event = session.eventAt(node.seq);
+                const source = event?.type === 'user/message' ? event.data.source : undefined;
+                const ownNudge = source?.kind === 'dsh-span-compaction' && 'form' in source && source.form === 'nudge';
+                const eligible = event?.type === 'assistant/message' || event?.type === 'tool/result' || ownNudge;
+                if (seq >= cutoff || !inClosedStep(seq) || !eligible) {
+                    flush();
+                    continue;
+                }
+                mass += node.tokens;
+                last = index;
+                if (safeBalancedBefore(session, node.seq))
+                    starts.push(index);
+                if (safeBalancedAfter(session, node.seq))
+                    ends[index] = 1;
+            }
+            flush();
+        }
+    }
+    // Many protected instruction nodes may split a long turn into many blocks.
+    // Bound the response globally, not just within each individual block.
+    const positions = new Map(nodes.map((node, index) => [node.seq, index]));
+    const largestInSurfaceOrder = (spans, limit) => spans
+        .sort((a, b) => b.tokens - a.tokens)
+        .slice(0, limit)
+        .sort((a, b) => positions.get(a.start) - positions.get(b.start));
     return {
         targets,
         ranges,
+        currentTurnTargets: largestInSurfaceOrder(currentTurnTargets, MAX_TARGETS),
+        currentTurnRanges: largestInSurfaceOrder(currentTurnRanges, MAX_RANGES),
         totalTokens: measurement.totalTokens,
         compactableTokens,
-        note: 'Ranges are ready-made contiguous blocks of finished history (the current turn is excluded): prefer the largest one whose details are no longer needed verbatim. Targets are single safe cut points, not the limit — compact accepts any balanced range, and one large block saves far more than many small nodes. Compact as soon as a block of work is finished, without waiting for a reminder.',
+        note: 'ranges and targets are earlier history; currentTurnRanges and currentTurnTargets are separate opt-in, structurally balanced earlier current-turn candidates. Structural balance does not imply semantic safety: the model must exclude the current request, unfinished work, unanswered questions, pending approvals and anything still needed verbatim. Endpoints identify surface positions, not numeric seq intervals. Candidates are not exhaustive.',
     };
 }
 /**
  * Register `compact_targets` and `compact` on the global tool registry.
  * @param ctx - plugin context.
  */
-export function registerCompressTools(ctx, enabled = () => true) {
+export function registerCompressTools(ctx, enabled = () => true, options = () => ({})) {
     // `tools` is declared in this plugin's static inject, so the property is the
     // live registry (the same access pattern the first-party tool plugins use).
     const tools = ctx.tools;
@@ -355,9 +439,9 @@ export function registerCompressTools(ctx, enabled = () => true) {
         description: [
             'List candidate spans for model-driven compaction, plus what this conversation actually costs.',
             'Proactive policy: compact as soon as a coherent block of work is finished and will not be needed verbatim — after a task, a review round or a debugging session, and before starting a new phase. Do not wait for the user to ask and do not wait for context pressure; raw history is paid for on every later request.',
-            '`ranges` are ready-made contiguous blocks that together cover the finished history, each with its node count and priced tokens: compact the largest one whose details are no longer needed verbatim. `targets` are the largest single safe cut points, for reaching into history the ranges do not already cover. Neither list is the limit — compact() accepts any balanced start..end range.',
-            'compactableTokens is the priced total of all finished history, so it is the honest upper bound of one call; the current turn is excluded from every offer. A healthy session keeps totalTokens near 10% of the model window.',
-            'Never include in a range: the current task, unanswered user questions, pending approvals, or anything still needed verbatim.',
+            '`ranges` and `targets` offer earlier history; `currentTurnRanges` and `currentTurnTargets` separately offer opt-in earlier current-turn spans. These are structurally balanced only, not necessarily semantically safe. The model must evaluate every candidate. Endpoints are surface positions, not numerical seq intervals. Neither list is exhaustive.',
+            'compactableTokens is the priced total of earlier history, not an estimate of semantic safety. A healthy session keeps totalTokens near 10% of the model window.',
+            'Never include in a range: the current user request, unfinished work, unanswered user questions, pending approvals, or anything still needed verbatim.',
         ].join(' '),
         parameters: {},
         output: targetsOutput,
@@ -366,7 +450,7 @@ export function registerCompressTools(ctx, enabled = () => true) {
             if (agent === undefined) {
                 throw new ToolContextUnavailableError('compact_targets requires a calling agent');
             }
-            return buildTargets(ctx, agent.session);
+            return buildTargets(ctx, agent.session, options());
         },
     }), { when: () => enabled() });
     const disposeCompact = tools.register(defineTool({
@@ -374,9 +458,9 @@ export function registerCompressTools(ctx, enabled = () => true) {
         description: [
             'Replace one conversation range with a durable technical summary you write yourself; no auxiliary summarization request is sent and the range is never replayed to the model.',
             'Use it proactively at every milestone: when a block of work is done (task complete, review finished, debugging closed) and its details will not be needed verbatim, fold it now. Do not wait for the user to ask and do not wait for a reminder.',
-            'Choose the range to maximise net reduction: prefer one large, contiguous, completed block (an old task with its debugging, a finished review) over many small nodes. Net saving is roughly shadowedTokens minus the summary you write, so a span smaller than its own summary loses.',
+            'Choose the range to maximise net reduction: prefer one large, contiguous, completed block over many small nodes. Compare the estimated route price of replaced content against the framed checkpoint; shadowedTokens is a separate heuristic estimate, not net savings.',
             'start and end must be surface seqs that do not split a tool call/result pair; an unbalanced pair fails the call — read the error and adjust the edge.',
-            'Keep out of the range: the current task, unanswered user questions, pending approvals, or anything still needed verbatim — carry those facts in the summary instead. Checkpoints and re-injected system reminders are already compressed, so skipping them costs little.',
+            'Keep out of the range: the current user request, unfinished work, unanswered user questions, pending approvals, or anything still needed verbatim — carry needed context in the summary instead. Earlier completed stages of the current turn may be considered. Checkpoints and re-injected system reminders are already compressed, so skipping them costs little.',
             'Compaction is expected, not optional: a long session stays affordable only while finished work keeps being folded into summaries, and the checkpoint card preserves what a later turn needs.',
         ].join(' '),
         parameters: {
@@ -388,7 +472,7 @@ export function registerCompressTools(ctx, enabled = () => true) {
             end: {
                 type: 'number',
                 required: true,
-                description: 'Inclusive last surface seq of the range. May be far after start to cover one large completed block.',
+                description: 'Inclusive last surface seq of the range. It must follow start on the surface, even if its numeric seq is smaller.',
             },
             summary: {
                 type: 'string',
@@ -414,15 +498,31 @@ export function registerCompressTools(ctx, enabled = () => true) {
             const summary = args.summary.trim();
             if (summary.length === 0)
                 throw new Error('compact: summary must not be empty');
+            // Metrics are best effort and must never prevent or misreport a commit.
+            let before;
+            try {
+                before = ctx.tokenMeter.measure(agent.session).nodes;
+            }
+            catch { /* unavailable */ }
             try {
                 const result = await engine.compactRangeWithSummary(start, end, agent, summary, exec.signal);
+                let metrics;
+                if (before !== undefined) {
+                    try {
+                        metrics = measureCompaction(before, result, ctx.tokenMeter.measure(agent.session).nodes, agent.session);
+                    }
+                    catch { /* compaction already committed; omit unavailable estimates */ }
+                }
                 return {
                     ok: true,
                     start,
                     end,
                     shadowedNodes: result.shadowedSeqs.length,
                     shadowedTokens: result.shadowedTokenCount,
-                    message: `Compacted surface seqs ${start}-${end} into a model-authored summary (${result.shadowedTokenCount} priced tokens shadowed; net saving is that minus this summary).`,
+                    ...(metrics?.replacedRouteTokens === undefined ? {} : { replacedRouteTokens: metrics.replacedRouteTokens }),
+                    ...(metrics?.checkpointTokens === undefined ? {} : { checkpointTokens: metrics.checkpointTokens }),
+                    ...(metrics?.netEstimatedTokensSaved === undefined ? {} : { netEstimatedTokensSaved: metrics.netEstimatedTokensSaved }),
+                    message: `Compacted surface positions ${start} to ${end}. shadowedTokens is a gross fixed-heuristic estimate, not route price or net savings. Route and checkpoint estimates are included only when attributable; their difference is not necessarily the change in total request price.`,
                 };
             }
             catch (error) {

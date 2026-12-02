@@ -26,6 +26,8 @@ import { FIELDS, RULE_FIELD, settingsBooleanField, settingsWindowRulesField, typ
 export interface SpanSettings {
   spanBudgetTokens?: number
   toolsEnabled?: boolean
+  currentTurnCandidates?: boolean
+  currentTurnRetainSteps?: number
   nudgeEnabled?: boolean
   nudgeRatio?: number
   nudgeMinTokens?: number

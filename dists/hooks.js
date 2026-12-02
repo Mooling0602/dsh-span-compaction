@@ -27,7 +27,10 @@ import { readLive } from "./live-config.js";
  */
 export function mountHooks(ctx, config) {
     const toolsEnabled = () => readLive(config.toolsEnabled) !== false;
-    const stopTools = registerCompressTools(ctx, toolsEnabled);
+    const stopTools = registerCompressTools(ctx, toolsEnabled, () => ({
+        currentTurnCandidates: readLive(config.currentTurnCandidates) === true,
+        currentTurnRetainSteps: readLive(config.currentTurnRetainSteps),
+    }));
     // A reminder without the tools would point the model at two tools it cannot
     // call, so hiding the tools pauses the reminder instead of leaving it to fire.
     const stopNudge = registerNudge(ctx, () => ({

@@ -210,17 +210,21 @@ test('the interval reminder compacts at a safe pause instead of waiting for the 
   assert.match(text, /Make one attempt with normal approval/)
   assert.match(text, /if declined, send the final reply without asking again/)
   assert.match(text, /Older finished turns are fair game even while the task continues/)
-  assert.match(text, /checkpoints and injected reminders are already compressed/)
+  assert.match(text, /earlier finished stages of the current turn may also be considered when the tool exposes them/)
+  assert.match(text, /Keep out: the current request and unfinished work/)
+  assert.doesNotMatch(text, /Keep out: the current turn/)
+  assert.match(text, /checkpoints and injected reminders are already compressed/i)
   assert.doesNotMatch(text, /Compact now, in this turn/)
 })
 
-test('the strong reminder judges every step and never waits for the task to end', () => {
+test('the strong reminder requires verified safe boundaries and permits deferral', () => {
   const text = buildStrongReminder({ tokens: 1, window: 2, ratio: 0.2 })
-  assert.match(text, /Each step, judge whether a safe cut point exists now/)
-  assert.match(text, /Do not wait for the task to end/)
-  assert.match(text, /save unanswered questions, pending tasks or anything you should still remember/)
-  assert.match(text, /compact after the present action is done, but do not delay too long/)
-  assert.doesNotMatch(text, /Never compact the current turn/)
+  assert.match(text, /suggestions are not proof that a range is safe/)
+  assert.match(text, /Never guess sequence numbers/)
+  assert.match(text, /unanswered questions, pending decisions/)
+  assert.match(text, /Keep the current request, unresolved work/)
+  assert.doesNotMatch(text, /compact the current task/)
+  assert.match(text, /continue the task normally and revisit at a later safe pause/)
   assert.match(text, /If the user declined a compaction or asked you not to retry/)
 })
 
@@ -228,6 +232,7 @@ test('the turn reminder compacts before the new task starts', () => {
   const text = buildTurnReminder({ tokens: 1, window: 2, ratio: 0.2 })
   assert.match(text, /A new task starts while context is still large/)
   assert.match(text, /Before you begin/)
+  assert.match(text, /Keep the current request, unfinished work/)
   assert.match(text, /start the task normally/)
 })
 
@@ -302,10 +307,7 @@ test('ranges split monotonic history into seq intervals', () => {
   assert.equal(blocks[blocks.length - 1]!.to, seqs.length - 1)
 })
 
-test('a compaction checkpoint head never starts a range', () => {
-  // A checkpoint carries the seq of the event that wrote it, so it sits before a
-  // retained tail whose seqs are older: a block starting there has no valid
-  // start..end interval and must be skipped instead of inverted.
+test('a checkpoint with a newer seq can start a surface-order range', () => {
   const seqs = [8884, 9107, 8737, 8741, 8750, 8760, 8770, 8780, 8790, 8800]
   const nodes = seqs.map(seq => ({ seq, tokens: 1_000 }))
   const canStart = seqs.map((_, index) => index).slice(1)
@@ -313,10 +315,9 @@ test('a compaction checkpoint head never starts a range', () => {
   const mass = (from: number, to: number) => (to - from + 1) * 1_000
   const blocks = planRangeBlocks(nodes, canStart, canEnd, seqs.length - 1, 9_000, mass)
   assert.ok(blocks.length > 0)
-  for (const block of blocks) {
-    assert.ok(seqs[block.from]! <= seqs[block.to]!)
-    assert.notEqual(block.from, 1)
-  }
+  assert.equal(blocks[0]!.from, 1)
+  assert.ok(seqs[blocks[0]!.from]! > seqs[blocks[0]!.to]!)
+  assert.equal(blocks.at(-1)!.to, seqs.length - 1)
 })
 
 console.log(`\n${passed} checks passed`)

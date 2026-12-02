@@ -34,6 +34,8 @@ test('the page declares one control per setting, flat and in order', () => {
     'spanBudgetTokens',
     'thresholdRatio',
     'toolsEnabled',
+    'currentTurnCandidates',
+    'currentTurnRetainSteps',
     'nudgeEnabled',
     'nudgeEnforce',
     'nudgeRatio',
@@ -59,6 +61,8 @@ test('every field has copy in both dictionaries', () => {
 test('enforcement copy states the default is off in both languages', () => {
   assert.match(en.enforceHint, /^Default off\./)
   assert.match(zh.enforceHint, /^默认关闭。/)
+  assert.match(en.enforceHint, /compaction result.*next step/)
+  assert.match(zh.enforceHint, /压缩结束.*下一步解除/)
 })
 
 test('both dictionaries carry exactly the same keys', () => {

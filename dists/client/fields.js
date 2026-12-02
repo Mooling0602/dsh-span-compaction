@@ -16,6 +16,8 @@ export const FIELDS = [
     { field: 'spanBudgetTokens', kind: 'number', label: 'budget', hint: 'budgetHint' },
     { field: 'thresholdRatio', kind: 'number', label: 'threshold', hint: 'thresholdHint' },
     { field: 'toolsEnabled', kind: 'switch', label: 'tools', hint: 'toolsHint' },
+    { field: 'currentTurnCandidates', kind: 'switch', label: 'currentTurn', hint: 'currentTurnHint' },
+    { field: 'currentTurnRetainSteps', kind: 'number', label: 'retainSteps', hint: 'retainStepsHint' },
     { field: 'nudgeEnabled', kind: 'switch', label: 'nudge', hint: 'nudgeHint' },
     { field: 'nudgeEnforce', kind: 'switch', label: 'enforce', hint: 'enforceHint' },
     { field: 'nudgeRatio', kind: 'number', label: 'ratio', hint: 'ratioHint' },
