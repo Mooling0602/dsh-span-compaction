@@ -2,15 +2,15 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { discoverDshVersions } from '../.github/scripts/discover-dsh-versions.ts'
 
-const manifest = { engines: { dsh: '>=0.2.2-rc.1 <0.2.3-0 || >=0.2.3-alpha.2 <0.3.0-0' } }
+const manifest = { engines: { dsh: '>=0.2.2-rc.1 <0.2.3-0 || >=0.2.3-alpha.2 <0.4.0-0' } }
 
 const packument = (...versions: string[]) => ({ versions: Object.fromEntries(versions.map(version => [version, {}])) })
 
 test('CI selects and sorts only DSH versions admitted by the runtime range', () => {
   assert.deepEqual(discoverDshVersions(manifest, packument(
     '0.2.4-rc.1', '0.2.3-alpha.2', '0.3.0-alpha.1', '0.2.3', '0.2.2-rc.5', '0.2.3-alpha.1',
-    '0.2.2-rc.1', '0.2.2', '0.2.1-rc.5',
-  )), ['0.2.2-rc.1', '0.2.2-rc.5', '0.2.2', '0.2.3-alpha.2', '0.2.3', '0.2.4-rc.1'])
+    '0.2.2-rc.1', '0.2.2', '0.2.1-rc.5', '0.3.0-0', '0.3.0', '0.4.0-0', '0.4.0-alpha.1', '0.4.0',
+  )), ['0.2.2-rc.1', '0.2.2-rc.5', '0.2.2', '0.2.3-alpha.2', '0.2.3', '0.2.4-rc.1', '0.3.0-0', '0.3.0-alpha.1', '0.3.0'])
 })
 
 test('CI rejects invalid registry data and an empty compatibility matrix', () => {

@@ -45,7 +45,7 @@
   },
   "engines": {
     "node": ">=24.0.0",
-    "dsh": ">=0.2.2-rc.1 <0.2.3-0 || >=0.2.3-alpha.2 <0.3.0-0"
+    "dsh": ">=0.2.2-rc.1 <0.2.3-0 || >=0.2.3-alpha.2 <0.4.0-0"
   },
   "keywords": [
     "dsh",
@@ -68,11 +68,11 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.1.0 || ^4.2.0-alpha.1",
-    "@deepseek-ai/dsh-agent": ">=0.2.2-rc.1 <0.2.3-0 || >=0.2.3-alpha.2 <0.3.0-0",
-    "@deepseek-ai/dsh-client-ui-primitives": ">=0.2.2-rc.1 <0.2.3-0 || >=0.2.3-alpha.2 <0.3.0-0",
-    "@deepseek-ai/dsh-compaction": ">=0.2.2-rc.1 <0.2.3-0 || >=0.2.3-alpha.2 <0.3.0-0",
-    "@deepseek-ai/dsh-compaction-basic": ">=0.2.2-rc.1 <0.2.3-0 || >=0.2.3-alpha.2 <0.3.0-0",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.1 <0.2.3-0 || >=0.2.3-alpha.2 <0.3.0-0",
+    "@deepseek-ai/dsh-agent": ">=0.2.2-rc.1 <0.2.3-0 || >=0.2.3-alpha.2 <0.4.0-0",
+    "@deepseek-ai/dsh-client-ui-primitives": ">=0.2.2-rc.1 <0.2.3-0 || >=0.2.3-alpha.2 <0.4.0-0",
+    "@deepseek-ai/dsh-compaction": ">=0.2.2-rc.1 <0.2.3-0 || >=0.2.3-alpha.2 <0.4.0-0",
+    "@deepseek-ai/dsh-compaction-basic": ">=0.2.2-rc.1 <0.2.3-0 || >=0.2.3-alpha.2 <0.4.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.1 <0.2.3-0 || >=0.2.3-alpha.2 <0.4.0-0",
     "@deepseek-ai/schemastery": "^3.19.0 || ^3.20.0-alpha.1"
   },
   "devDependencies": {
