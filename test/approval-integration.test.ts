@@ -31,11 +31,19 @@ async function fixture(order: 'review-first' | 'gate-first') {
     return next()
   }, { prepend: true })
   if (order === 'review-first') { review(); gate() } else { gate(); review() }
-  const pipeline = new ToolExecutionPipeline(ctx, { get: (name) => ({
-    name,
-    execute: async () => { bodies.push(name); return { ok: true } },
-    output: { schema: { type: 'object' }, render: () => [{ type: 'text', text: 'ok' }] },
-  }) as never })
+  const definitions = new Map<string, unknown>()
+  const pipeline = new ToolExecutionPipeline(ctx, { get: (name) => {
+    let definition = definitions.get(name)
+    if (definition === undefined) {
+      definition = {
+        name,
+        execute: async () => { bodies.push(name); return { ok: true } },
+        output: { schema: { type: 'object' }, render: () => [{ type: 'text', text: 'ok' }] },
+      }
+      definitions.set(name, definition)
+    }
+    return definition as never
+  } })
   const agent = { session: {} } as never
   async function run(name: string) {
     const prepared = await pipeline.prepare({ name, arguments: {}, callId: 'call' as never, signal: new AbortController().signal, agent })

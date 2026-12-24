@@ -4,11 +4,13 @@
  */
 
 import assert from 'node:assert/strict'
+import { Context } from '@deepseek-ai/cordis'
+import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import Engine, { DEFAULT_SPAN_BUDGET_TOKENS } from '../src/engine.ts'
+import Engine, { DEFAULT_SPAN_BUDGET_TOKENS, withThreshold } from '../src/engine.ts'
 import z from '@deepseek-ai/schemastery'
 import { volatileForm } from '../node_modules/@deepseek-ai/dsh-settings/lib/types/schema.js'
+import { createTestSession } from './session-fixture.ts'
 
 const distEnginePath = '../dists/engine.js'
 const { default: DistEngine } = await import(distEnginePath) as { default: typeof Engine }
@@ -61,6 +63,20 @@ function resultNode(seq: number, tokens: number) {
 function engineWith(budget: number) {
   const engine = Object.create(Engine.prototype)
   engine.spanBudgetTokens = budget
+  engine.pressureFailures = new WeakMap()
+  engine.config = {
+    thresholdRatio: 0.8,
+    headroomTokens: 65_536,
+    retainTail: false,
+    retainRatio: 0.16,
+    quoteRatio: 0.16,
+    quoteTokens: 32_768,
+    quoteBeforeSummary: false,
+    includeFailedToolCalls: false,
+    maxSummaryOmissions: 3,
+    summaryToolResultLimits: { thresholdChars: 2048, headChars: 1536, tailChars: 448 },
+    modelPolicies: [],
+  }
   engine.ctx = {
     tokenMeter: { measure: (session: ReturnType<typeof makeSession>) => ({ nodes: session.surface.nodes.map(seq => ({ seq, tokens: (session.eventAt(seq) as { tokens: number }).tokens })) }) },
     logger: { info: () => {} },
@@ -77,6 +93,57 @@ test('the schema preserves zero, defaults an omitted budget, and rejects invalid
   for (const spanBudgetTokens of [-1, 0.5]) {
     assert.throws(() => parseConfig({ spanBudgetTokens }), /spanBudgetTokens/)
   }
+})
+
+test('stock configuration fields survive schema normalization at both scopes', () => {
+  const parseConfig = Engine.Config as unknown as (input: object) => Record<string, any>
+  const policy = {
+    retainTail: true, retainRatio: 0.1, quoteRatio: 0.2, quoteTokens: 0,
+    quoteBeforeSummary: true, includeFailedToolCalls: true, minSummaryTokens: 1024,
+    maxSummaryOmissions: 2, summaryToolResultLimits: { thresholdChars: 2048, headChars: 1536, tailChars: 448 },
+    maxPressureFailures: 4, compactionRetries: 1,
+  }
+  const parsed = parseConfig({ ...policy, modelPolicies: [{ provider: 'p', model: 'm', ...policy }] })
+  for (const [key, value] of Object.entries(policy)) {
+    assert.deepEqual(parsed[key], value, key)
+    assert.deepEqual(parsed.modelPolicies[0][key], value, `modelPolicies.${key}`)
+  }
+})
+
+test('old stock rejects new configuration keys instead of silently dropping them', () => {
+  if (BasicCompactionEngine.Config.dict?.retainTail) return
+  for (const config of [
+    { quoteTokens: 0 },
+    { modelPolicies: [{ provider: 'p', model: 'm', minSummaryTokens: 1024 }] },
+  ]) {
+    const parsed = (Engine.Config as unknown as (value: object) => object)(config)
+    assert.throws(() => new Engine(new Context(), parsed), /unknown key/)
+  }
+})
+
+test('new stock requires an explicit retention choice for legacy retention fields', () => {
+  const dict = BasicCompactionEngine.Config.dict!
+  const previous = dict.retainTail
+  try {
+    // Simulate the new stock schema while exercising the constructor guard.
+    dict.retainTail = z.boolean()
+    assert.throws(() => new Engine(new Context(), { retainRatio: 0.1 }), /set retainTail explicitly/)
+    assert.throws(() => new Engine(new Context(), {
+      modelPolicies: [{ provider: 'p', model: 'm', retainTokens: 100 }],
+    }), /modelPolicies\[0\] must set retainTail explicitly/)
+  } finally {
+    if (previous === undefined) delete dict.retainTail
+    else dict.retainTail = previous
+  }
+})
+
+test('live threshold respects tail retention only when it is enabled', () => {
+  const legacy = { thresholdRatio: 0.8, retainRatio: 0.3 } as Parameters<typeof withThreshold>[0]
+  assert.equal(withThreshold(legacy, 0.1).thresholdRatio, 0.31)
+  const quoting = { ...legacy, retainTail: false }
+  assert.equal(withThreshold(quoting, 0.1).thresholdRatio, 0.1)
+  const tail = { ...legacy, retainTail: true }
+  assert.equal(withThreshold(tail, 0.1).thresholdRatio, 0.31)
 })
 
 test('strong reminder count has a bounded live Host schema', () => {
@@ -158,13 +225,14 @@ test('an unknown boundary leaves the range alone', () => {
 })
 
 function retryFixture(budget: number, fail: (attempt: number) => void) {
-  const session = Session.create(SessionId('span-budget-retry'))
-  session.append('turn/start', { turn: 1 })
+  const session = createTestSession('span-budget-retry')
+  session.append([['turn/start', { turn: 1 }]])
   const costs = new Map<number, number>()
   const range = [50_000, 80_000, 90_000, 110_000].map((tokens, index) => {
-    const { seq } = session.append('user/message', createUserMessage({
+    const [event] = session.append([['user/message', createUserMessage({
       source: { kind: 'user' }, content: [{ type: 'text', text: `node ${index}` }],
-    }), { surfaceOp: 'append' })
+    }), { surfaceOp: 'append' }]])
+    const seq = event!.seq
     costs.set(seq, tokens)
     return seq
   })
@@ -248,7 +316,8 @@ for (const summarized of [true, false]) {
     const closeError = new Error('failed to record compaction end')
     f.session.append = new Proxy(f.session.append, {
       apply(append, receiver, args: unknown[]) {
-        if (args[0] === 'compaction/end') throw closeError
+        if (args[0] === 'compaction/end'
+          || (Array.isArray(args[0]) && args[0][0]?.[0] === 'compaction/end')) throw closeError
         return Reflect.apply(append, receiver, args)
       },
     })

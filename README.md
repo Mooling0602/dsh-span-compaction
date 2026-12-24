@@ -23,10 +23,11 @@ grows large. Automatic compaction stays enabled as an overflow safety net.
 ## What it changes
 
 Only the span a pass is allowed to replay. Range selection, retention policy,
-stability checks, shadow pricing, the checkpoint message and the commit path are
-all the stock ones — this is a subclass of `BasicCompactionEngine`, not a
-reimplementation, so `/compact`, pressure compaction and overflow recovery keep
-working.
+stability checks, shadow pricing, the checkpoint message and the commit path stay
+compatible with the stock engine, so `/compact`, pressure compaction, model-switch
+compaction and overflow recovery keep working. On DSH 0.4 the stock pressure path
+bypasses `compactRegion`; the plugin mirrors the published pressure rules and
+commits each budget-sized pass through the stock transaction.
 
 ## Install
 
@@ -72,9 +73,9 @@ The profile-level stock engine must be disabled so Span Compaction can own the `
 `@deepseek-ai/dsh-compaction-basic` and `@deepseek-ai/schemastery` are
 peer dependencies: the runtime resolves them from the installation scope, so the
 plugin tracks the host version instead of pinning its own copy. Supported hosts are
-DSH `0.2.2-rc.1` and later `0.2.2` releases, plus `0.2.3-alpha.2` and later `0.2.x`
-releases. The plugin works with both Cordis 4.1 (the `0.2.2` line) and 4.2 (the
-`0.2.3` line), and CI boots every published runtime in that range.
+DSH `0.3.0-alpha.1` through `0.4.x`. Support for `0.2.x` and Cordis 4.1 was dropped
+when DSH 0.4 changed compaction pressure routing, retention, and tool registration.
+CI boots every published runtime in that range.
 
 ## Taking over preset engines
 
@@ -186,6 +187,15 @@ Every stock engine key still applies and can be set in `cordis.patch.yml`:
     spanBudgetTokens: 120000
     thresholdRatio: 0.7
 ```
+
+DSH 0.4 removed `compactionRetries` and changed retention so recent dialogue is
+quoted instead of keeping a raw tail. If you configure `retainRatio` or
+`retainTokens` on 0.4, also set `retainTail: true` to retain the old behavior; the
+entry rejects this setting when the choice is ambiguous. The new `retainTail`,
+`quoteRatio`, `quoteTokens`, `quoteBeforeSummary`, `includeFailedToolCalls`,
+`minSummaryTokens`, `maxSummaryOmissions`, `summaryToolResultLimits`, and
+`maxPressureFailures` keys are passed to the host. `compactionRetries` remains
+available on DSH 0.3.
 
 Leaving `spanBudgetTokens` unset uses the default of `160000`. Setting it to `0` removes the replay limit on the first attempt. If the budget is `0` or above the default and automatic compaction fails without cancellation or a history replacement, the plugin retries once at the default without changing the saved setting. Budgets from `1` through `160000` do not get this extra retry. Model and proxy limits still apply; automatic thresholds, retention, manual `/compact`, and model-authored `compact` are unchanged.
 

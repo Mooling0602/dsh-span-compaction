@@ -14,7 +14,7 @@
 
 ## 它改了什么
 
-只改一次压缩允许重放的那一段。区间选择、保留策略、稳定性检查、影子定价、检查点消息和提交路径全部沿用原生实现——这是 `BasicCompactionEngine` 的子类而不是重写，所以 `/compact`、压力压缩和溢出恢复都照常工作。
+只改一次压缩允许重放的那一段。区间选择、保留策略、稳定性检查、影子定价、检查点消息和提交路径保持与原生引擎兼容，所以 `/compact`、压力压缩、模型切换时的压缩和溢出恢复都照常工作。DSH 0.4 的原生压力路径会绕开 `compactRegion`；插件按已发布的压力规则计算预算，并通过原生事务提交每一轮压缩。
 
 ## 安装
 
@@ -46,7 +46,7 @@ dsh plugin --profile web remove dsh-span-compaction
 
 必须禁用宿主层的原生引擎，才能由 Span Compaction 提供 `compaction` 服务。`auto: false` 只停用压力和溢出监听器，原生引擎仍会注册该服务。Profile 补丁不能直接修改 agent 预设内的引擎行；这些行由预设 gate 单独替换，并保留各自的 `auto` 设置。
 
-`@deepseek-ai/cordis`、`@deepseek-ai/dsh-compaction`、`@deepseek-ai/dsh-compaction-basic` 和 `@deepseek-ai/schemastery` 是 peer 依赖：运行时从安装作用域解析它们，插件因此跟随宿主版本，而不是固定自己的一份。支持 DSH `0.2.2-rc.1` 及后续 0.2.2 发行版，以及 `0.2.3-alpha.2` 及后续 0.2.x 发行版。插件同时兼容 Cordis 4.1（0.2.2 系列）与 4.2（0.2.3 系列），CI 会启动该范围内每个已发布的运行时。
+`@deepseek-ai/cordis`、`@deepseek-ai/dsh-compaction`、`@deepseek-ai/dsh-compaction-basic` 和 `@deepseek-ai/schemastery` 是 peer 依赖：运行时从安装作用域解析它们，插件因此跟随宿主版本，而不是固定自己的一份。支持 DSH `0.3.0-alpha.1` 至 `0.4.x`。DSH 0.4 改变了压缩压力路径、保留策略和工具注册方式，因此不再支持 `0.2.x` 与 Cordis 4.1。CI 会启动该范围内每个已发布的运行时。
 
 ## 接管预设引擎
 
@@ -120,6 +120,8 @@ profile patch 无法定位嵌在 agent 预设内部的 entry，而每个会话�
     spanBudgetTokens: 120000
     thresholdRatio: 0.7
 ```
+
+DSH 0.4 移除了 `compactionRetries`，并把保留策略改为在检查点中引用近期对话，而不是保留原始尾部。在 0.4 上配置 `retainRatio` 或 `retainTokens` 时，同时设置 `retainTail: true` 可保留旧行为；没有明确选择时，入口会拒绝该配置。新的 `retainTail`、`quoteRatio`、`quoteTokens`、`quoteBeforeSummary`、`includeFailedToolCalls`、`minSummaryTokens`、`maxSummaryOmissions`、`summaryToolResultLimits` 和 `maxPressureFailures` 键会传给宿主。`compactionRetries` 在 DSH 0.3 上仍然可用。
 
 留空或未设置 `spanBudgetTokens` 时，使用默认值 `160000`。设为 `0` 时，首次尝试不限制重放长度。预算为 `0` 或大于默认值时，如果自动压缩失败且未取消、未替换历史，插件会用默认预算重试一次，不修改已保存的设置。预算在 `1` 至 `160000` 之间时不额外重试。模型和代理的请求上限仍然有效，自动压缩阈值、历史保留规则、手动 `/compact` 和模型调用的 `compact` 均不受影响。
 

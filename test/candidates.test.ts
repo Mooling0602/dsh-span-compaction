@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { buildTargets, planRangeBlocks } from '../src/compress-tool.ts'
 import Engine from '../src/engine.ts'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createTestSession } from './session-fixture.ts'
 
 function fixture() {
   const events = new Map<number, any>()
@@ -197,17 +197,31 @@ test('many protected nodes do not create an unbounded candidate response', () =>
 })
 
 test('native transaction accepts a checkpoint-to-tail range with descending endpoint seqs', async () => {
-  const session = Session.create(SessionId('candidates-checkpoint-order'))
-  session.append('turn/start', { turn: 1 })
+  const session = createTestSession('candidates-checkpoint-order')
+  session.append([['turn/start', { turn: 1 }]])
   const message = (text: string) => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
-  const first = session.append('user/message', message('first'), { surfaceOp: 'append' }).seq
-  const tail = session.append('user/message', message('tail'), { surfaceOp: 'append' }).seq
-  const checkpoint = session.append('user/message', message('checkpoint'), {
+  const first = session.append([['user/message', message('first'), { surfaceOp: 'append' }]])[0]!.seq
+  const tail = session.append([['user/message', message('tail'), { surfaceOp: 'append' }]])[0]!.seq
+  const checkpoint = session.append([['user/message', message('checkpoint'), {
     surfaceOp: { op: 'replace', startSeq: first, endSeq: first },
     sourceEventSeqs: [first],
-  }).seq
+  }]])[0]!.seq
   assert.ok(checkpoint > tail)
   const engine = Object.create(Engine.prototype) as Engine
+  ;(engine as any).pressureFailures = new WeakMap()
+  ;(engine as any).config = {
+    thresholdRatio: 0.8,
+    headroomTokens: 65_536,
+    retainTail: false,
+    retainRatio: 0.16,
+    quoteRatio: 0.16,
+    quoteTokens: 32_768,
+    quoteBeforeSummary: false,
+    includeFailedToolCalls: false,
+    maxSummaryOmissions: 3,
+    summaryToolResultLimits: { thresholdChars: 2048, headChars: 1536, tailChars: 448 },
+    modelPolicies: [],
+  }
   ;(engine as any).ctx = {
     tokenMeter: {
       measure: () => ({ nodes: session.surface.nodes.map(seq => ({ seq, tokens: 1000, heuristicTokens: 1000 })) }),

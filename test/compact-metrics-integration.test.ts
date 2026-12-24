@@ -1,23 +1,38 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import Engine from '../src/engine.ts'
 import { registerCompressTools } from '../src/compress-tool.ts'
+import { createTestSession } from './session-fixture.ts'
+import type { Session } from '@deepseek-ai/dsh-session'
 
 function fixture(failAt?: 'before' | 'after') {
-  const session = Session.create(SessionId(`metrics-${failAt ?? 'normal'}`))
-  session.append('turn/start', { turn: 1 })
-  const append = (text: string) => session.append('user/message', createUserMessage({
+  const session = createTestSession(`metrics-${failAt ?? 'normal'}`)
+  session.append([['turn/start', { turn: 1 }]])
+  const append = (text: string) => session.append([['user/message', createUserMessage({
     source: { kind: 'user' }, content: [{ type: 'text', text }],
-  }), { surfaceOp: 'append' }).seq
+  }), { surfaceOp: 'append' }]])[0]!.seq
   const start = append('old history '.repeat(500))
   const end = append('more history '.repeat(500))
   const meter = new TokenMeter(new Context())
   const before = meter.measure(session).nodes
   const engine = Object.create(Engine.prototype) as Engine
+  ;(engine as any).pressureFailures = new WeakMap()
+  ;(engine as any).config = {
+    thresholdRatio: 0.8,
+    headroomTokens: 65_536,
+    retainTail: false,
+    retainRatio: 0.16,
+    quoteRatio: 0.16,
+    quoteTokens: 32_768,
+    quoteBeforeSummary: false,
+    includeFailedToolCalls: false,
+    maxSummaryOmissions: 3,
+    summaryToolResultLimits: { thresholdChars: 2048, headChars: 1536, tailChars: 448 },
+    modelPolicies: [],
+  }
   ;(engine as any).ctx = { tokenMeter: meter, logger: { info: () => {} }, waterfall: () => false }
   ;(engine as any).modelSummaries = new WeakMap()
   let measurements = 0

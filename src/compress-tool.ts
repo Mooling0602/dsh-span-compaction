@@ -488,7 +488,7 @@ export function registerCompressTools(ctx: Context, enabled: () => boolean = () 
   // `tools` is declared in this plugin's static inject, so the property is the
   // live registry (the same access pattern the first-party tool plugins use).
   const tools = ctx.tools
-  const disposeTargets = tools.register(defineTool({
+  const targets = defineTool({
     name: 'compact_targets',
     description: [
       'List candidate spans for model-driven compaction, plus what this conversation actually costs.',
@@ -506,9 +506,9 @@ export function registerCompressTools(ctx: Context, enabled: () => boolean = () 
       }
       return buildTargets(ctx, agent.session, options())
     },
-  }), { when: () => enabled() })
+  })
 
-  const disposeCompact = tools.register(defineTool({
+  const compact = defineTool({
     name: 'compact',
     description: [
       'Replace one conversation range with a durable technical summary you write yourself; no auxiliary summarization request is sent and the range is never replayed to the model.',
@@ -585,10 +585,55 @@ export function registerCompressTools(ctx: Context, enabled: () => boolean = () 
         }
       }
     },
-  }), { when: () => enabled() })
+  })
+
+  // Older tool services resolve `when` per model step. Newer registry roots
+  // removed conditional registrations; publish or withdraw the definitions when
+  // the owning Loader commits the volatile setting instead.
+  if (typeof (tools as unknown as { include?: unknown }).include !== 'function') {
+    const register = tools.register.bind(tools) as unknown as (
+      tool: typeof targets | typeof compact, options: { when: () => boolean },
+    ) => () => void
+    const disposeTargets = register(targets, { when: enabled })
+    let disposeCompact: () => void
+    try {
+      disposeCompact = register(compact, { when: enabled })
+    } catch (error) {
+      disposeTargets()
+      throw error
+    }
+    return () => { disposeCompact(); disposeTargets() }
+  }
+
+  let disposers: Array<() => void> = []
+  const update = () => {
+    const active = enabled()
+    if (active === (disposers.length !== 0)) return
+    if (!active) {
+      for (const dispose of disposers.reverse()) dispose()
+      disposers = []
+      return
+    }
+    const first = tools.register(targets)
+    try {
+      disposers = [first, tools.register(compact)]
+    } catch (error) {
+      first()
+      throw error
+    }
+  }
+  update()
+  let offUpdate: () => void
+  try {
+    offUpdate = ctx.on('loader/volatile-update', update)
+  } catch (error) {
+    for (const dispose of disposers.reverse()) dispose()
+    throw error
+  }
 
   return () => {
-    disposeCompact()
-    disposeTargets()
+    offUpdate()
+    for (const dispose of disposers.reverse()) dispose()
+    disposers = []
   }
 }

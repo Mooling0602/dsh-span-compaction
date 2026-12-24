@@ -3,7 +3,7 @@ import test from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import { ToolsService } from '@deepseek-ai/dsh-tools'
-import { executeToolBatch, ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { registerNudge } from '../src/nudge.ts'
 
 // Real Cordis event dispatch, tools registry, guards and batch pipeline; only the
@@ -23,8 +23,7 @@ function fixture(mode: 'success' | 'guard' | 'failure') {
     request: () => { throw new Error('direct confirmation must not use the tool approval policy') },
   } as never)
   const tools = new ToolsService(ctx)
-  const pipeline = new ToolExecutionPipeline(ctx)
-  tools.setExecutor({ describe: () => ({ schemas: [] }), execute: input => executeToolBatch(input, pipeline, () => 1) })
+  tools.setRoot(new NativeToolRegistry('nudge-pipeline-test'))
   let executions = 0
   tools.register({
     name: 'ordinary_work', description: 'in-memory work', parameters: {},

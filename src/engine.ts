@@ -21,7 +21,7 @@ import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Context } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/dsh-token-meter'
+import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
 import z from '@deepseek-ai/schemastery'
 import { planSpanCut } from './span.ts'
 import { effectiveBudget, readLive, type LiveValue } from './live-config.ts'
@@ -29,6 +29,8 @@ import type { ResolvedConfig } from '@deepseek-ai/dsh-compaction-basic'
 import { type HooksConfig } from './hooks.ts'
 import type { ApprovalConfig } from './approval.ts'
 import { DEFAULT_NUDGE_EVERY_STEPS, DEFAULT_NUDGE_MIN_TOKENS, DEFAULT_NUDGE_RATIO, DEFAULT_NUDGE_STRONG_RATIO, DEFAULT_NUDGE_STRONG_REPEATS, nudgeWindowRulesSchema } from './nudge.ts'
+import { pressureRangeTokens, resolvePressureSpec, selectPressureRange, type PressureHeader, type PressureRange, type PressureSpec } from './pressure-policy.ts'
+import { pruneUnsupportedSchemaValues } from './stock-config.ts'
 
 /** Default per-pass replay budget, in route-priced tokens. */
 export const DEFAULT_SPAN_BUDGET_TOKENS = 160_000
@@ -45,9 +47,22 @@ const thresholdRatio = z.number()
 const headroomTokens = z.number().step(1).min(0)
 const retainRatio = z.number()
 const retainTokens = z.number().step(1).min(0)
+const retainTail = z.boolean()
+const quoteRatio = z.number()
+const quoteTokens = z.number().step(1).min(0)
+const quoteBeforeSummary = z.boolean()
+const includeFailedToolCalls = z.boolean()
 const summarizationProvider = z.string()
 const summarizationModel = z.string()
 const maxTokens = z.number().step(1).min(1)
+const minSummaryTokens = z.number().step(1).min(1)
+const maxSummaryOmissions = z.number().step(1).min(0)
+const summaryToolResultLimits = z.object({
+  thresholdChars: z.number().step(1).min(1),
+  headChars: z.number().step(1).min(0),
+  tailChars: z.number().step(1).min(0),
+})
+const maxPressureFailures = z.number().step(1).min(1)
 const compactionRetries = z.number().step(1).min(0)
 const maxOverflowRetries = z.number().step(1).min(0)
 const modelPolicy = z.object({
@@ -55,11 +70,20 @@ const modelPolicy = z.object({
   model: z.string().required(),
   thresholdRatio,
   headroomTokens,
+  retainTail,
   retainRatio,
   retainTokens,
+  quoteRatio,
+  quoteTokens,
+  quoteBeforeSummary,
+  includeFailedToolCalls,
   summarizationProvider,
   summarizationModel,
   maxTokens,
+  minSummaryTokens,
+  maxSummaryOmissions,
+  summaryToolResultLimits,
+  maxPressureFailures,
   compactionRetries,
   maxOverflowRetries,
 })
@@ -91,11 +115,20 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
       .i18n({ zh: '自动压缩阈值（0.1–1）：计费上下文达到所路由模型窗口的这个比例时，在步边界自动压缩。' })
       .volatile(),
     headroomTokens,
+    retainTail,
     retainRatio,
     retainTokens,
+    quoteRatio,
+    quoteTokens,
+    quoteBeforeSummary,
+    includeFailedToolCalls,
     summarizationProvider,
     summarizationModel,
     maxTokens,
+    minSummaryTokens,
+    maxSummaryOmissions,
+    summaryToolResultLimits,
+    maxPressureFailures,
     compactionRetries,
     maxOverflowRetries,
     modelPolicies: z.array(modelPolicy),
@@ -178,6 +211,35 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
       exemptTargets: _exemptTargets,
       ...stock
     } = config
+    // The flat schema above owns keys from both host generations. The Loader
+    // may materialize every schema key as an own property with value
+    // `undefined`; remove those placeholders for keys the mounted stock engine
+    // does not know, while letting an explicit unsupported value fail loudly.
+    const stockDict = BasicCompactionEngine.Config.dict ?? {}
+    const stockKeys = new Set(Object.keys(stockDict))
+    const mutableStock = stock as unknown as Record<string, unknown> & {
+      modelPolicies?: Array<Record<string, unknown>>
+    }
+    pruneUnsupportedSchemaValues(mutableStock, stockKeys)
+    // In newer stock engines retention settings otherwise become no-ops by
+    // default. Require an explicit choice instead of silently changing them.
+    if (BasicCompactionEngine.Config.dict?.retainTail) {
+      const current = stock as unknown as {
+        retainRatio?: number
+        retainTokens?: number
+        retainTail?: boolean
+        modelPolicies?: Array<{ retainTail?: boolean; retainRatio?: number; retainTokens?: number }>
+      }
+      if ((current.retainRatio !== undefined || current.retainTokens !== undefined) && current.retainTail === undefined) {
+        throw new Error('SpanCompactionConfig: set retainTail explicitly when configuring retainRatio or retainTokens; use true to preserve the raw tail')
+      }
+      current.modelPolicies?.forEach((policy, index) => {
+        if ((policy.retainRatio !== undefined || policy.retainTokens !== undefined)
+          && policy.retainTail === undefined && current.retainTail === undefined) {
+          throw new Error(`SpanCompactionConfig: modelPolicies[${index}] must set retainTail explicitly when configuring retainRatio or retainTokens; use true to preserve the raw tail`)
+        }
+      })
+    }
     // The stock resolver compares numbers, so a volatile reference cannot ride
     // through it: the initial value is resolved once, and the live value is
     // applied on top of the resolved policy below.
@@ -195,6 +257,15 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
       enumerable: true,
       get: () => withThreshold(resolved, this.thresholdRatio),
     })
+    if (usesPressureRangePath()) {
+      // Newer BasicCompactionEngine versions route both step pressure and
+      // model-switch pressure through this (compiled as an ordinary) method.
+      // Keep that entry point, but replace its one-shot implementation with
+      // repeated budget-sized passes so a large history still converges.
+      ;(this as unknown as PressureAdapterHost).compactPressure = (
+        agent, header, signal, requireBelowThreshold, summaryPaused = false,
+      ) => this.compactPressureWithinBudget(agent, header, signal, requireBelowThreshold, summaryPaused)
+    }
   }
 
   /**
@@ -302,6 +373,113 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
   }
 
   /**
+   * Run step-boundary and model-switch pressure through budgeted passes on
+   * hosts whose stock pressure path bypasses `compactRegion` (DSH 0.4).
+   */
+  private async compactPressureWithinBudget(
+    agent: Agent,
+    header: PressureHeader,
+    signal: AbortSignal,
+    requireBelowThreshold: boolean,
+    summaryPaused = false,
+  ): Promise<CompactionResult | null> {
+    const session = agent.session
+    const meter = this.ctx.tokenMeter
+    const options = this.ctx as unknown as {
+      llm: { resolveModelInfo(provider: string, model: string, signal?: AbortSignal): Promise<{ context?: { contextWindow: number }; defaultMaxTokens?: number }> }
+      get(name: string): { pruneSession?: (session: Session) => void } | undefined
+    }
+    let measurement = meter.measure(session, header as never)
+    const info = await options.llm.resolveModelInfo(header.config.provider, header.config.model, signal)
+    if (info.context === undefined) {
+      throw new Error(`compaction-basic: no context capacity for ${header.config.provider}/${header.config.model}`)
+    }
+    const spec = resolvePressureSpec(
+      this.config,
+      header,
+      info.context.contextWindow,
+      header.config.maxTokens ?? info.defaultMaxTokens ?? 0,
+    )
+    if (measurement.totalTokens < spec.thresholdTokens) return null
+    const pruner = options.get('toolResultPruner')
+    if (pruner?.pruneSession !== undefined) {
+      pruner.pruneSession(session)
+      measurement = meter.measure(session, header as never)
+    }
+    if (measurement.totalTokens < spec.thresholdTokens || summaryPaused) return null
+
+    let result: CompactionResult | null = null
+    while (measurement.totalTokens >= spec.thresholdTokens) {
+      signal.throwIfAborted()
+      const range = selectPressureRange(session, measurement, spec.retainTokens, true)
+      if (range === null) {
+        if (result === null && !requireBelowThreshold) return null
+        throw new Error(
+          'no safe compaction range can reduce context below threshold '
+          + `(${measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`,
+        )
+      }
+      const generation = session.surface.replaceGeneration
+      result = await this.compactPressureRange(range, agent, signal, spec, measurement)
+      measurement = meter.measure(session, header as never)
+      if (measurement.totalTokens >= spec.thresholdTokens && session.surface.replaceGeneration === generation) {
+        throw new Error('compaction did not replace the session surface')
+      }
+    }
+    return result
+  }
+
+  /** Commit one budget-sized pressure pass, retrying once with the default budget on failure. */
+  private async compactPressureRange(
+    range: PressureRange,
+    agent: Agent,
+    signal: AbortSignal,
+    spec: PressureSpec,
+    measurement: TokenMeasurement,
+  ): Promise<CompactionResult> {
+    const session = agent.session
+    const budget = effectiveBudget(this.ctx, this.spanBudgetTokens)
+    const attempt = async (limit: number): Promise<CompactionResult> => {
+      const selected = this.narrowRangeFromMeasurement(session, measurement.nodes, range.start, range.end, limit)
+      if (selected.end !== range.end) {
+        this.ctx.logger.info(
+          `span compaction: replay budget ${limit} narrows seq ${range.start}-${range.end} to ${range.start}-${selected.end}`,
+        )
+      }
+      const compactRange = (this as unknown as PressureAdapterHost).compactRange
+      if (compactRange === undefined) throw new Error('compaction-basic: pressure transaction is unavailable')
+      return compactRange.call(this, range.start, selected.end, agent, {
+        owner: 'current-turn',
+        stability: 'whole-surface',
+        quoteTokens: spec.quoteTokens,
+        quoteBeforeSummary: spec.quoteBeforeSummary,
+        includeFailedToolCalls: spec.includeFailedToolCalls,
+        checkpointLimitTokens: spec.thresholdTokens - (measurement.totalTokens - selected.tokens),
+        maxSummaryOmissions: spec.maxSummaryOmissions,
+        toolResultLimits: spec.summaryToolResultLimits,
+      }, signal)
+    }
+    const generation = session.surface.replaceGeneration
+    try {
+      return await attempt(budget)
+    } catch (error) {
+      if ((budget !== 0 && budget <= DEFAULT_SPAN_BUDGET_TOKENS)
+        || signal?.aborted || session.surface.replaceGeneration !== generation
+        || (error instanceof ManualCompactionError && error.code === 'busy')) throw error
+
+      this.ctx.logger.info(
+        `span compaction: retrying pressure pass with default replay budget ${DEFAULT_SPAN_BUDGET_TOKENS}`,
+      )
+      try {
+        return await attempt(DEFAULT_SPAN_BUDGET_TOKENS)
+      } catch (retryError) {
+        if (retryError instanceof ManualCompactionError && retryError.code === 'busy') throw error
+        throw retryError
+      }
+    }
+  }
+
+  /**
    * Last seq of the largest balanced prefix of a range that fits the budget.
    * @param session - session owning the surface positions.
    * @param start - inclusive first surface-node seq of the selected range.
@@ -312,17 +490,54 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
   narrowRange(session: Session, start: SessionSeq, end: SessionSeq, budget = effectiveBudget(this.ctx, this.spanBudgetTokens)): SessionSeq {
     if (budget === 0) return end
     const { nodes } = this.ctx.tokenMeter.measure(session)
+    return this.narrowRangeFromMeasurement(session, nodes, start, end, budget).end
+  }
+
+  private narrowRangeFromMeasurement(
+    session: Session,
+    nodes: TokenMeasurement['nodes'],
+    start: SessionSeq,
+    end: SessionSeq,
+    budget: number,
+  ): { end: SessionSeq; tokens: number } {
+    const fullTokens = pressureRangeTokens({ nodes } as TokenMeasurement, start, end)
+    if (budget === 0) return { end, tokens: fullTokens }
     const startIndex = nodes.findIndex(node => node.seq === start)
     const endIndex = nodes.findIndex(node => node.seq === end)
-    if (startIndex < 0 || endIndex <= startIndex) return end
+    if (startIndex < 0 || endIndex <= startIndex) return { end, tokens: fullTokens }
     const range = nodes.slice(startIndex, endIndex + 1)
     const cut = planSpanCut(
       range.map(node => node.tokens ?? 0),
       budget,
       index => toolPairingBalancedAfter(session, range[index]!.seq),
     )
-    return cut === null ? end : range[cut]!.seq
+    const selectedEnd = cut === null ? end : range[cut]!.seq
+    const tokens = cut === null ? fullTokens : range.slice(0, cut + 1).reduce((total, node) => total + (node.tokens ?? 0), 0)
+    return { end: selectedEnd, tokens }
   }
+}
+
+interface PressureAdapterHost {
+  compactPressure?: (
+    agent: Agent,
+    header: PressureHeader,
+    signal: AbortSignal,
+    requireBelowThreshold: boolean,
+    summaryPaused?: boolean,
+  ) => Promise<CompactionResult | null>
+  compactRange?: (
+    start: SessionSeq,
+    end: SessionSeq,
+    agent: Agent,
+    options: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) => Promise<CompactionResult>
+}
+
+/** Whether the stock engine takes the 0.4 one-shot compactRange pressure path. */
+function usesPressureRangePath(): boolean {
+  const dict = (BasicCompactionEngine.Config as unknown as { dict?: Record<string, unknown> }).dict
+  return Boolean(dict?.retainTail && dict?.maxPressureFailures)
 }
 
 /**
@@ -338,7 +553,9 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
 export function withThreshold(resolved: ResolvedConfig, live: LiveValue<number> | undefined): ResolvedConfig {
   const value = readLive(live)
   if (typeof value !== 'number' || !Number.isFinite(value)) return resolved
-  const floor = Math.min(0.99, (resolved.retainRatio ?? 0) + 0.01)
+  // Old stock engines always retain a tail; newer ones may instead quote it.
+  const retainTail = (resolved as ResolvedConfig & { retainTail?: boolean }).retainTail !== false
+  const floor = retainTail ? Math.min(0.99, (resolved.retainRatio ?? 0) + 0.01) : 0
   const thresholdRatio = Math.min(1, Math.max(floor, value))
   return thresholdRatio === resolved.thresholdRatio ? resolved : { ...resolved, thresholdRatio }
 }

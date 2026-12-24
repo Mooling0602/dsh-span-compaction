@@ -283,7 +283,7 @@ test('window rule conversion accepts empty and valid lists and rejects malformed
 
 test('window rules share atomic save, discard, and revision-fenced failure with scalar fields', async () => {
   const compiled = await build({
-    entryPoints: ['node_modules/@deepseek-ai/dsh-client-ui-primitives/src/settings-form/form-model.ts'],
+    entryPoints: ['node_modules/@deepseek-ai/dsh-client-ui-primitives/src/client/settings-form/form-model.ts'],
     bundle: true, write: false, format: 'esm', platform: 'node',
     plugins: [{ name: 'test-store', setup(build) {
       build.onResolve({ filter: /^@deepseek-ai\/dsh-client-store$/ }, () => ({ path: 'store', namespace: 'test' }))
