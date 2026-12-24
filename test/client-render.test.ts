@@ -89,6 +89,7 @@ const FIELDS: SpanFieldStates = {
   nudgeEnforce: { text: 'off', overridden: false, invalid: false },
   nudgeRatio: { text: '0.7', overridden: false, invalid: false },
   nudgeStrongRatio: { text: '0.25', overridden: false, invalid: false },
+  nudgeStrongRepeats: { text: '3', overridden: false, invalid: false },
   nudgeMinTokens: { text: '50000', overridden: false, invalid: false },
   nudgeEverySteps: { text: '8', overridden: false, invalid: false },
   approveCompact: { text: 'on', overridden: false, invalid: false },
@@ -142,6 +143,8 @@ test('every field is drawn with its own copy', () => {
   assert.match(markup, /候选查询结束、压缩结束或首次拦截后，下一步解除/)
   assert.match(markup, /不保证一定执行压缩/)
   assert.match(markup, /提醒上下文比例/)
+  assert.match(markup, /连续强提醒次数/)
+  assert.match(markup, /首条提醒计入总次数/)
   assert.match(markup, /触发提醒的最少 token/)
   assert.match(markup, /提醒间隔步数/)
   assert.match(markup, /压缩前请求确认/)
@@ -151,7 +154,7 @@ test('every field is drawn with its own copy', () => {
 
 test('numbers render as inputs holding the stored value', () => {
   const markup = render()
-  for (const field of ['spanBudgetTokens', 'thresholdRatio', 'currentTurnRetainSteps', 'nudgeRatio', 'nudgeStrongRatio', 'nudgeMinTokens', 'nudgeEverySteps']) {
+  for (const field of ['spanBudgetTokens', 'thresholdRatio', 'currentTurnRetainSteps', 'nudgeRatio', 'nudgeStrongRatio', 'nudgeStrongRepeats', 'nudgeMinTokens', 'nudgeEverySteps']) {
     assert.match(markup, new RegExp(`id="plugin-config-span-${field}"`))
   }
   assert.match(markup, /value="160000"/)

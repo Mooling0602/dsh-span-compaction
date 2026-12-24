@@ -22,6 +22,7 @@ export const FIELDS = [
     { field: 'nudgeEnforce', kind: 'switch', label: 'enforce', hint: 'enforceHint' },
     { field: 'nudgeRatio', kind: 'number', label: 'ratio', hint: 'ratioHint' },
     { field: 'nudgeStrongRatio', kind: 'number', label: 'strongRatio', hint: 'strongRatioHint' },
+    { field: 'nudgeStrongRepeats', kind: 'number', label: 'strongRepeats', hint: 'strongRepeatsHint' },
     { field: 'nudgeMinTokens', kind: 'number', label: 'minTokens', hint: 'minTokensHint' },
     { field: 'nudgeEverySteps', kind: 'number', label: 'everySteps', hint: 'everyStepsHint' },
     { field: 'approveCompact', kind: 'switch', label: 'approval', hint: 'approvalHint' },
@@ -29,6 +30,20 @@ export const FIELDS = [
 ];
 export const RULE_FIELD = 'nudgeWindowRules';
 export const RULE_COLUMNS = ['maxWindowTokens', 'ratio', 'strongRatio', 'minTokens'];
+/** Validate the bounded integer before staging it for the Host. */
+export function settingsStrongRepeatsField() {
+    return {
+        field: 'nudgeStrongRepeats',
+        format: value => typeof value === 'number' ? String(value) : '',
+        parse: text => {
+            const trimmed = text.trim();
+            if (!trimmed)
+                return { kind: 'clear' };
+            const value = Number(trimmed);
+            return Number.isInteger(value) && value >= 1 && value <= 10 ? { kind: 'set', value } : undefined;
+        },
+    };
+}
 /** Preserve incomplete inputs in the draft; only valid rows become Host values. */
 export function readRuleDrafts(text) {
     try {

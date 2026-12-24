@@ -62,11 +62,13 @@ var en = {
   ratio: "Reminder context ratio",
   ratioHint: "Default 0.2. Above 0 and at most 1; the token floor must be reached as well.",
   strongRatio: "Strong reminder threshold",
-  strongRatioHint: "Default 0.25. At this share of the window steps carry a short reminder, subject to cooldown after checking or attempting compaction; a declined compaction pauses the strong cadence for the rest of that turn.",
+  strongRatioHint: "Default 0.25. At this share of the window eligible steps carry consecutive reminders before cooldown; a declined compaction pauses them for the rest of that turn.",
+  strongRepeats: "Consecutive strong reminders",
+  strongRepeatsHint: "Default 3; integer 1–10. The first reminder counts toward the total; after reminders on consecutive steps reach this count, the strong cadence enters cooldown.",
   minTokens: "Minimum tokens before a reminder",
   minTokensHint: "Default 100,000. With an unknown context window, twice this count is required.",
   everySteps: "Steps between reminders",
-  everyStepsHint: "Default 10. Context must also grow by at least 2%.",
+  everyStepsHint: "Default 10. Cooldown does not apply within a strong-reminder burst; context must also grow by at least 2%.",
   windowRules: "Window-specific reminder rules",
   windowRulesHint: "Default: no rules. Window values must be unique. A rule matches when the absolute difference from the model window is at most 10% of the rule window value. The smallest difference wins; ties favor the larger rule value. If none matches or the window is unknown, the global reminder settings apply.",
   windowRulesInvalid: "Use unique positive integer window values, ratios from 0.01 to 1, a strong ratio at least as large as the ratio, and non-negative integer minimum tokens.",
@@ -111,11 +113,13 @@ var zh = {
   ratio: "提醒上下文比例",
   ratioHint: "默认 0.2。大于 0 且不超过 1，并需同时达到最低 token 数。",
   strongRatio: "强提醒阈值",
-  strongRatioHint: "默认 0.25。达到窗口该比例后步骤附带简短提醒，查询或尝试压缩后进入冷却；用户拒绝压缩只暂停当前轮次的强提醒。",
+  strongRatioHint: "默认 0.25。达到窗口该比例后符合条件的步骤连续提醒指定次数，再进入冷却；用户拒绝压缩只暂停当前轮次的强提醒。",
+  strongRepeats: "连续强提醒次数",
+  strongRepeatsHint: "默认 3，范围为 1–10 的整数。首条提醒计入总次数；连续步骤提醒达到此次数后进入冷却。",
   minTokens: "触发提醒的最少 token",
   minTokensHint: "默认 100,000。模型窗口未知时，需达到该数值的两倍。",
   everySteps: "提醒间隔步数",
-  everyStepsHint: "默认 10。上下文还须增长至少 2%。",
+  everyStepsHint: "默认 10。连续强提醒期间不受间隔限制；冷却结束还须上下文增长至少 2%。",
   windowRules: "分窗口提醒规则",
   windowRulesHint: "默认无规则。规则窗口值不得重复；模型窗口与规则窗口值的绝对差不超过规则窗口值的 10% 时匹配。取绝对差最小的规则，平局取较大规则窗口值；未匹配或窗口未知时使用全局提醒设置。",
   windowRulesInvalid: "规则窗口值须为不重复的正整数；比例须为 0.01 至 1，强提醒比例不得低于提醒比例；最低 token 须为非负整数。",
@@ -167,6 +171,7 @@ var FIELDS = [
   { field: "nudgeEnforce", kind: "switch", label: "enforce", hint: "enforceHint" },
   { field: "nudgeRatio", kind: "number", label: "ratio", hint: "ratioHint" },
   { field: "nudgeStrongRatio", kind: "number", label: "strongRatio", hint: "strongRatioHint" },
+  { field: "nudgeStrongRepeats", kind: "number", label: "strongRepeats", hint: "strongRepeatsHint" },
   { field: "nudgeMinTokens", kind: "number", label: "minTokens", hint: "minTokensHint" },
   { field: "nudgeEverySteps", kind: "number", label: "everySteps", hint: "everyStepsHint" },
   { field: "approveCompact", kind: "switch", label: "approval", hint: "approvalHint" },
@@ -174,6 +179,18 @@ var FIELDS = [
 ];
 var RULE_FIELD = "nudgeWindowRules";
 var RULE_COLUMNS = ["maxWindowTokens", "ratio", "strongRatio", "minTokens"];
+function settingsStrongRepeatsField() {
+  return {
+    field: "nudgeStrongRepeats",
+    format: (value) => typeof value === "number" ? String(value) : "",
+    parse: (text) => {
+      const trimmed = text.trim();
+      if (!trimmed) return { kind: "clear" };
+      const value = Number(trimmed);
+      return Number.isInteger(value) && value >= 1 && value <= 10 ? { kind: "set", value } : void 0;
+    }
+  };
+}
 function readRuleDrafts(text) {
   try {
     const value = JSON.parse(text);
@@ -224,7 +241,7 @@ function settingsBooleanField(field) {
 }
 
 // src/client/settings-controller.ts
-var SPECS = [...FIELDS.map((field) => field.kind === "switch" ? settingsBooleanField(field.field) : (0, import_dsh_client_ui_primitives.settingsNumberField)(field.field)), settingsWindowRulesField()];
+var SPECS = [...FIELDS.map((field) => field.kind === "switch" ? settingsBooleanField(field.field) : field.field === "nudgeStrongRepeats" ? settingsStrongRepeatsField() : (0, import_dsh_client_ui_primitives.settingsNumberField)(field.field)), settingsWindowRulesField()];
 var SpanCardController = class {
   form;
   store;
@@ -439,6 +456,74 @@ function ValueField(props) {
   );
 }
 
+// src/client/pressure-approval.tsx
+var import_react = require("react");
+var import_jsx_runtime2 = require("react/jsx-runtime");
+var PRESSURE_CONFIRM_ID = "span-compaction-pressure-confirm";
+function selectPressureApproval(owner) {
+  const pending = owner.pendingInteraction;
+  if (!pending || pending.kind !== "question" || !Array.isArray(pending.questions) || pending.questions.length !== 1 || pending.review !== void 0) return null;
+  const item = pending.questions[0];
+  const intent = item?.intent;
+  if (!item || item.id !== PRESSURE_CONFIRM_ID || intent?.kind !== "approval" || item.multiSelect === true || intent.approve !== "确定" || intent.reject !== "不用了" || intent.always !== void 0 || intent.remember !== void 0 || item.options?.length !== 2 || !item.options.some((option) => option.label === intent.approve) || !item.options.some((option) => option.label === intent.reject) || typeof pending.answer !== "function" || typeof pending.subscribe !== "function" || typeof pending.getSnapshot !== "function") return null;
+  return { pending, item };
+}
+function PressureApproval({ matched }) {
+  return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(PressureApprovalCard, { matched }, matched.pending.key);
+}
+function PressureApprovalCard({ matched: { pending, item } }) {
+  const snapshot = (0, import_react.useSyncExternalStore)(pending.subscribe, pending.getSnapshot, pending.getSnapshot);
+  const [busy, setBusy] = (0, import_react.useState)(false);
+  const [failed, setFailed] = (0, import_react.useState)(false);
+  const inFlight = (0, import_react.useRef)(false);
+  const mounted = (0, import_react.useRef)(false);
+  (0, import_react.useEffect)(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const submit = async (label) => {
+    const current = pending.getSnapshot();
+    if (inFlight.current || current.closed || current.channel === "none") return;
+    inFlight.current = true;
+    setBusy(true);
+    setFailed(false);
+    try {
+      await pending.answer({ answers: [{ id: item.id, selected: [label] }] });
+    } catch {
+      if (mounted.current) setFailed(true);
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  };
+  const disabled = busy || snapshot.closed || snapshot.channel === "none";
+  return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("section", { "aria-label": item.question, style: { padding: "16px", border: "1px solid var(--dsh-border, #888)", borderRadius: "12px", background: "var(--dsh-bg, inherit)" }, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: item.question }),
+    failed && !snapshot.closed && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { role: "alert", children: "提交失败，请重试。" }),
+    /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { style: { display: "flex", gap: "8px" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", disabled, onClick: () => {
+        void submit("不用了");
+      }, children: "不用了" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", disabled, onClick: () => {
+        void submit("确定");
+      }, children: "确定" })
+    ] })
+  ] });
+}
+function mountPressureApproval(ctx) {
+  ctx.inject(["slots", "uiSession"], (scope) => {
+    if (!scope.get("uiSession")) return;
+    const slots = scope.slots;
+    slots.inject("conversation.composer", () => slots.register({
+      name: "conversation.composer",
+      priority: -1,
+      select: selectPressureApproval
+    }, PressureApproval));
+  });
+}
+
 // src/client/index.ts
 var BUNDLE_NAME = "dsh-span-compaction";
 var ENTRY_ID = "span-compaction";
@@ -447,6 +532,11 @@ function apply(ctx) {
     mountSettingsPage(ctx);
   } catch (error) {
     console.error("dsh-span-compaction: settings page failed to mount", error);
+  }
+  try {
+    mountPressureApproval(ctx);
+  } catch (error) {
+    console.error("dsh-span-compaction: approval card failed to mount", error);
   }
 }
 function mountSettingsPage(ctx) {

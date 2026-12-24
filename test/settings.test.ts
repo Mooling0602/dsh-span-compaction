@@ -11,7 +11,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { FIELDS, RULE_FIELD, settingsBooleanField } from '../src/client/fields.ts'
+import { FIELDS, RULE_FIELD, settingsBooleanField, settingsStrongRepeatsField } from '../src/client/fields.ts'
 import { en, zh, type LocaleKey } from '../src/client/locales.ts'
 
 let passed = 0
@@ -40,6 +40,7 @@ test('the page declares one control per setting, flat and in order', () => {
     'nudgeEnforce',
     'nudgeRatio',
     'nudgeStrongRatio',
+    'nudgeStrongRepeats',
     'nudgeMinTokens',
     'nudgeEverySteps',
     'approveCompact',
@@ -79,6 +80,15 @@ test('the boolean spec keeps the Host type and stages both ways', () => {
   assert.deepEqual(spec.parse('off'), { kind: 'set', value: false })
   assert.equal(spec.parse('yes'), undefined)
   assert.equal(spec.parse(''), undefined)
+})
+
+test('strong reminder count accepts only integers from 1 to 10 or clearing', () => {
+  const spec = settingsStrongRepeatsField()
+  assert.equal(spec.field, 'nudgeStrongRepeats')
+  assert.equal(spec.format(3), '3')
+  assert.deepEqual(spec.parse(''), { kind: 'clear' })
+  for (const value of [1, 3, 10]) assert.deepEqual(spec.parse(String(value)), { kind: 'set', value })
+  for (const value of ['0', '11', '1.5', 'NaN', 'Infinity']) assert.equal(spec.parse(value), undefined)
 })
 
 // The Host half needs the DSH packages; a bare checkout skips the cross-check

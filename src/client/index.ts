@@ -19,6 +19,7 @@ import type { ClientContext, Translate } from './contracts.ts'
 import { LOCALE_NS, dictionaryFor, en, zh } from './locales.ts'
 import { SpanCardController } from './settings-controller.ts'
 import { SpanSettingsPage } from './settings-page.tsx'
+import { mountPressureApproval } from './pressure-approval.tsx'
 
 /** The bundle package name the Plugins page keys a bundle page by. */
 export const BUNDLE_NAME = 'dsh-span-compaction'
@@ -37,6 +38,11 @@ export function apply(ctx: ClientContext): void {
     // A reload re-applies this bundle while the previous fiber is still being
     // torn down; a throw here would kill the plugin and leave its page gone.
     console.error('dsh-span-compaction: settings page failed to mount', error)
+  }
+  try {
+    mountPressureApproval(ctx)
+  } catch (error) {
+    console.error('dsh-span-compaction: approval card failed to mount', error)
   }
 }
 

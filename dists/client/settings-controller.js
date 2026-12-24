@@ -11,11 +11,11 @@
  * @module dsh-span-compaction/client/settings-controller
  */
 import { SettingsFormModel, settingsNumberField, } from '@deepseek-ai/dsh-client-ui-primitives';
-import { FIELDS, RULE_FIELD, settingsBooleanField, settingsWindowRulesField } from "./fields.js";
+import { FIELDS, RULE_FIELD, settingsBooleanField, settingsStrongRepeatsField, settingsWindowRulesField } from "./fields.js";
 /** The specs this page edits, in the order `FIELDS` renders them. */
 const SPECS = [...FIELDS.map(field => field.kind === 'switch'
         ? settingsBooleanField(field.field)
-        : settingsNumberField(field.field)), settingsWindowRulesField()];
+        : field.field === 'nudgeStrongRepeats' ? settingsStrongRepeatsField() : settingsNumberField(field.field)), settingsWindowRulesField()];
 /** Bridges this bundle's Host entry onto the page's staged form. */
 export class SpanCardController {
     form;

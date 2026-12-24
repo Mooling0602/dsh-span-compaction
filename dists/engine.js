@@ -19,7 +19,7 @@ import z from '@deepseek-ai/schemastery';
 import { planSpanCut } from "./span.js";
 import { effectiveBudget, readLive } from "./live-config.js";
 import {} from "./hooks.js";
-import { DEFAULT_NUDGE_EVERY_STEPS, DEFAULT_NUDGE_MIN_TOKENS, DEFAULT_NUDGE_RATIO, DEFAULT_NUDGE_STRONG_RATIO, nudgeWindowRulesSchema } from "./nudge.js";
+import { DEFAULT_NUDGE_EVERY_STEPS, DEFAULT_NUDGE_MIN_TOKENS, DEFAULT_NUDGE_RATIO, DEFAULT_NUDGE_STRONG_RATIO, DEFAULT_NUDGE_STRONG_REPEATS, nudgeWindowRulesSchema } from "./nudge.js";
 /** Default per-pass replay budget, in route-priced tokens. */
 export const DEFAULT_SPAN_BUDGET_TOKENS = 160_000;
 /**
@@ -101,8 +101,11 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
             .description('Context window ratio (0.01–1). Both this ratio and the token floor must be reached.')
             .i18n({ zh: '上下文窗口占比（0.01–1）：需同时达到此比例和最低 token 数。' }).volatile(),
         nudgeStrongRatio: z.number().min(0.01).max(1).default(DEFAULT_NUDGE_STRONG_RATIO)
-            .description('Strong reminder threshold (0.01–1): at this share of the window, new turns and eligible steps carry a reminder. Candidate lookups, compaction results or blocked tools trigger a cooldown; a declined compaction pauses it for that turn.')
-            .i18n({ zh: '强提醒阈值（0.01–1）：达到窗口该比例后，新轮次及符合条件的步骤附带提醒；查询候选、压缩结束或拦截工具后进入冷却，用户拒绝压缩则暂停当前轮次的强提醒。' }).volatile(),
+            .description('Strong reminder threshold (0.01–1): at this share of the window, eligible steps carry consecutive reminders before cooldown; a declined compaction pauses them for that turn.')
+            .i18n({ zh: '强提醒阈值（0.01–1）：达到窗口该比例后，符合条件的步骤连续提醒指定次数，再进入冷却；用户拒绝压缩则暂停当前轮次的强提醒。' }).volatile(),
+        nudgeStrongRepeats: z.number().step(1).min(1).max(10).default(DEFAULT_NUDGE_STRONG_REPEATS)
+            .description('Consecutive strong reminders (integer 1–10, default 3), including the first reminder; after reminders on consecutive steps, the strong cadence enters cooldown.')
+            .i18n({ zh: '连续强提醒总次数（1–10 的整数，默认 3），首条计入总次数；连续步骤提醒达到次数后进入冷却。' }).volatile(),
         nudgeMinTokens: z.number().step(1).min(0).default(DEFAULT_NUDGE_MIN_TOKENS)
             .description('Minimum tokens for a reminder. With an unknown window, twice this count is required.')
             .i18n({ zh: '提醒最低 token 数；模型窗口未知时，需达到该数值的两倍。' }).volatile(),
@@ -110,8 +113,8 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
             .description('Reminder rules match within 10% of the rule window value. The smallest absolute difference wins; ties favor the larger rule value. No match or unknown window uses global settings.')
             .i18n({ zh: '提醒规则在规则窗口值的 10% 容差内匹配，取绝对差最小者，平局取较大规则值；未匹配或窗口未知时使用全局设置。' }).volatile(),
         nudgeEverySteps: z.number().step(1).min(1).default(DEFAULT_NUDGE_EVERY_STEPS)
-            .description('Minimum steps between reminders; context must also grow by at least 2%.')
-            .i18n({ zh: '提醒至少间隔的步数；上下文还须增长至少 2%。' }).volatile(),
+            .description('Cooldown in steps between reminder bursts; context must also grow by at least 2%.')
+            .i18n({ zh: '提醒冷却步数；上下文还须增长至少 2%。连续强提醒期间不受此间隔限制。' }).volatile(),
         approveCompact: z.boolean().default(true)
             .description('Ask for consent before the `compact` tool replaces retained history; Full access does not prompt. When off, the `compact` tool skips downstream pre-execute policy, but built-in guards still apply. Auto review may still run if it precedes this policy. This setting only affects the `compact` tool.')
             .i18n({ zh: '模型的 compact 工具用摘要替换历史前请求确认；“完全权限”档无需确认。关闭后，compact 工具跳过下游预执行策略，但内置 guard 仍然生效。若 Auto 审查先于该策略执行，仍可能审查。该设置只影响 compact 工具。' }).volatile(),
@@ -130,7 +133,7 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
     constructor(ctx, config = {}) {
         // These keys belong to this plugin, not to the stock engine, and the stock
         // resolver rejects keys it does not know.
-        const { spanBudgetTokens = DEFAULT_SPAN_BUDGET_TOKENS, thresholdRatio: thresholdRatioLive, takeoverPresets: _takeoverPresets, toolsEnabled: _toolsEnabled, currentTurnCandidates: _currentTurnCandidates, currentTurnRetainSteps: _currentTurnRetainSteps, nudgeEnabled: _nudgeEnabled, nudgeEnforce: _nudgeEnforce, nudgeRatio: _nudgeRatio, nudgeStrongRatio: _nudgeStrongRatio, nudgeMinTokens: _nudgeMinTokens, nudgeWindowRules: _nudgeWindowRules, nudgeEverySteps: _nudgeEverySteps, approveCompact: _approveCompact, exemptTargets: _exemptTargets, ...stock } = config;
+        const { spanBudgetTokens = DEFAULT_SPAN_BUDGET_TOKENS, thresholdRatio: thresholdRatioLive, takeoverPresets: _takeoverPresets, toolsEnabled: _toolsEnabled, currentTurnCandidates: _currentTurnCandidates, currentTurnRetainSteps: _currentTurnRetainSteps, nudgeEnabled: _nudgeEnabled, nudgeEnforce: _nudgeEnforce, nudgeRatio: _nudgeRatio, nudgeStrongRatio: _nudgeStrongRatio, nudgeStrongRepeats: _nudgeStrongRepeats, nudgeMinTokens: _nudgeMinTokens, nudgeWindowRules: _nudgeWindowRules, nudgeEverySteps: _nudgeEverySteps, approveCompact: _approveCompact, exemptTargets: _exemptTargets, ...stock } = config;
         // The stock resolver compares numbers, so a volatile reference cannot ride
         // through it: the initial value is resolved once, and the live value is
         // applied on top of the resolved policy below.

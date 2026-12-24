@@ -33,6 +33,8 @@ export interface HooksConfig {
   nudgeRatio?: LiveValue<number>
   /** Share of the window from which eligible steps use the strong cadence. */
   nudgeStrongRatio?: LiveValue<number>
+  /** Consecutive strong reminders, including the first. */
+  nudgeStrongRepeats?: LiveValue<number>
   /** Absolute token floor the reminder waits for. */
   nudgeMinTokens?: LiveValue<number>
   nudgeWindowRules?: LiveValue<NudgeWindowRule[]>
@@ -62,6 +64,7 @@ export function mountHooks(ctx: Context, config: HooksConfig): () => void {
     enforce: readLive(config.nudgeEnforce),
     ratio: readLive(config.nudgeRatio),
     strongRatio: readLive(config.nudgeStrongRatio),
+    strongRepeats: readLive(config.nudgeStrongRepeats),
     minTokens: readLive(config.nudgeMinTokens),
     windowRules: readLive(config.nudgeWindowRules),
     everySteps: readLive(config.nudgeEverySteps),

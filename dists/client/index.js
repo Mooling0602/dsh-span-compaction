@@ -17,6 +17,7 @@
 import { LOCALE_NS, dictionaryFor, en, zh } from "./locales.js";
 import { SpanCardController } from "./settings-controller.js";
 import { SpanSettingsPage } from "./settings-page.js";
+import { mountPressureApproval } from "./pressure-approval.js";
 /** The bundle package name the Plugins page keys a bundle page by. */
 export const BUNDLE_NAME = 'dsh-span-compaction';
 /** The profile entry id this bundle's `cordis.patch.yml` row inserts. */
@@ -33,6 +34,12 @@ export function apply(ctx) {
         // A reload re-applies this bundle while the previous fiber is still being
         // torn down; a throw here would kill the plugin and leave its page gone.
         console.error('dsh-span-compaction: settings page failed to mount', error);
+    }
+    try {
+        mountPressureApproval(ctx);
+    }
+    catch (error) {
+        console.error('dsh-span-compaction: approval card failed to mount', error);
     }
 }
 /**

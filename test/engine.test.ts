@@ -79,6 +79,16 @@ test('the schema preserves zero, defaults an omitted budget, and rejects invalid
   }
 })
 
+test('strong reminder count has a bounded live Host schema', () => {
+  const parseConfig = Engine.Config as unknown as (input: object) => { nudgeStrongRepeats: { get(): number } }
+  assert.equal(parseConfig({}).nudgeStrongRepeats.get(), 3)
+  for (const value of [1, 3, 10]) assert.equal(parseConfig({ nudgeStrongRepeats: value }).nudgeStrongRepeats.get(), value)
+  for (const value of [0, 11, 1.5]) assert.throws(() => parseConfig({ nudgeStrongRepeats: value }))
+  const projected = new z(JSON.parse(JSON.stringify(volatileForm(Engine.Config as never)!.toJSON())))
+  assert.equal(projected({}).nudgeStrongRepeats, 3)
+  assert.throws(() => projected({ nudgeStrongRepeats: 11 }))
+})
+
 test('window rules validate in the live Host schema and its settings projection', () => {
   const rule = { maxWindowTokens: 1000, ratio: 0.2, strongRatio: 0.5, minTokens: 0 }
   for (const engine of [Engine, DistEngine]) {

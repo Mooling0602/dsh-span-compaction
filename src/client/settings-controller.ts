@@ -20,7 +20,7 @@ import {
   type SettingsFormShell,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SettingsFormScope } from '@deepseek-ai/dsh-client-ui-primitives'
-import { FIELDS, RULE_FIELD, settingsBooleanField, settingsWindowRulesField, type Field } from './fields.ts'
+import { FIELDS, RULE_FIELD, settingsBooleanField, settingsStrongRepeatsField, settingsWindowRulesField, type Field } from './fields.ts'
 
 /** The configuration section this page edits, a subset of the served schema by design. */
 export interface SpanSettings {
@@ -30,6 +30,7 @@ export interface SpanSettings {
   currentTurnRetainSteps?: number
   nudgeEnabled?: boolean
   nudgeRatio?: number
+  nudgeStrongRepeats?: number
   nudgeMinTokens?: number
   nudgeEverySteps?: number
 }
@@ -51,7 +52,7 @@ export interface SpanCardFace extends SettingsFormActions {
 /** The specs this page edits, in the order `FIELDS` renders them. */
 const SPECS = [...FIELDS.map(field => field.kind === 'switch'
   ? settingsBooleanField(field.field)
-  : settingsNumberField(field.field)), settingsWindowRulesField()]
+  : field.field === 'nudgeStrongRepeats' ? settingsStrongRepeatsField() : settingsNumberField(field.field)), settingsWindowRulesField()]
 
 /** Bridges this bundle's Host entry onto the page's staged form. */
 export class SpanCardController {

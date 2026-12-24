@@ -87,7 +87,7 @@ const client = loader.definition.factory(id => {
 })
 
 /** One fake client runtime, recording what the bundle asks of it. */
-function makeRuntime() {
+function makeRuntime(withSession = false) {
   const registered: SlotOptions[] = []
   const served: string[][] = []
   const dicts = new Map<string, Map<string, Dictionary>>()
@@ -101,8 +101,8 @@ function makeRuntime() {
       for (const name of names) declared.add(name)
       return callback(ctx)
     },
-    get() {
-      return undefined
+    get(name: string) {
+      return name === 'uiSession' && withSession ? {} : undefined
     },
     locale: {
       getSnapshot: () => ({ active: 'zh' }),
@@ -189,6 +189,18 @@ test('the page is one bundle configuration, keyed by the package name', () => {
   assert.equal(options.id, undefined)
 })
 
+test('the built bundle registers its pressure confirmation when session UI is available', () => {
+  const runtime = makeRuntime(true)
+  client.apply(runtime.ctx)
+  const approval = runtime.registered.find(options => options.name === 'conversation.composer') as unknown as {
+    priority: number
+    select(owner: { pendingInteraction?: unknown }): unknown
+  }
+  assert.ok(approval)
+  assert.equal(approval.priority, -1)
+  assert.equal(approval.select({}), null)
+})
+
 test('the entry receives its copy and its form controller', () => {
   const options = mount().registered[0]
   assert.ok(options)
@@ -214,10 +226,19 @@ test('the shipped controller registers the window rules spec', () => {
   assert.doesNotThrow(() => options.inject().hooks.spanCard.getSnapshot())
 })
 
+test('the shipped controller validates the strong reminder count', () => {
+  registeredSpecs.length = 0
+  mount().registered[0]!.inject()
+  const spec = registeredSpecs[0]!.find(item => item.field === 'nudgeStrongRepeats')!
+  assert.deepEqual(spec.parse('1'), { kind: 'set', value: 1 })
+  assert.deepEqual(spec.parse('10'), { kind: 'set', value: 10 })
+  for (const text of ['0', '11', '1.5']) assert.equal(spec.parse(text), undefined)
+})
+
 test('the page renders from the official primitives, not a bundled copy', () => {
   assert.equal(typeof client.SpanSettingsPage, 'function')
   assert.deepEqual(client.FIELDS.map(({ field }) => field), [
     'spanBudgetTokens', 'thresholdRatio', 'toolsEnabled', 'currentTurnCandidates', 'currentTurnRetainSteps', 'nudgeEnabled', 'nudgeEnforce',
-    'nudgeRatio', 'nudgeStrongRatio', 'nudgeMinTokens', 'nudgeEverySteps', 'approveCompact', 'exemptTargets',
+    'nudgeRatio', 'nudgeStrongRatio', 'nudgeStrongRepeats', 'nudgeMinTokens', 'nudgeEverySteps', 'approveCompact', 'exemptTargets',
   ])
 })

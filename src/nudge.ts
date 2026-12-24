@@ -40,7 +40,7 @@ declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'dsh-span-compaction': {
       kind: 'dsh-span-compaction'
-      form: 'nudge'
+      form: 'nudge' | 'confirmed-reminder'
       summary: string
     }
   }
@@ -54,6 +54,8 @@ export const DEFAULT_NUDGE_STRONG_RATIO = 0.25
 export const DEFAULT_NUDGE_MIN_TOKENS = 100_000
 /** Minimum steps between two interval nudges for one agent. */
 export const DEFAULT_NUDGE_EVERY_STEPS = 10
+/** Number of consecutive strong reminders, including the first. */
+export const DEFAULT_NUDGE_STRONG_REPEATS = 3
 
 export interface NudgeWindowRule {
   maxWindowTokens: number
@@ -99,6 +101,7 @@ export interface NudgeConfig {
   strongRatio?: number
   minTokens?: number
   everySteps?: number
+  strongRepeats?: number
   windowRules?: NudgeWindowRule[]
 }
 
@@ -183,10 +186,11 @@ export function buildStrongReminder(facts: ReminderFacts): string {
   return [
     '<span-compaction-reminder>',
     `Context pressure is high: ${pressureReading(facts)}.`,
-    'At the start of a high-pressure turn, other tools may briefly be blocked while you check compact_targets. Its suggestions are not proof that a range is safe, nor the only possible ranges.',
-    'Judge whether a worthwhile completed block is safe to replace. If so, call compact with verified boundaries and your own summary. Never guess sequence numbers. Keep the current request, unresolved work, unanswered questions, pending decisions, and anything still needed verbatim out of the range.',
+    'Prioritize a compaction attempt now. If you are editing a file, finish the current edit to a coherent state, then check for a safe range before starting another edit or other work. If you are not editing a file, check now; do not postpone until the task ends.',
+    'Call compact_targets, then call compact with your own summary and verified boundaries if you find a worthwhile completed block that is safe to replace. Candidate suggestions are not proof of safety or an exhaustive list. Never guess sequence numbers.',
+    'Keep the current request, unresolved work, unanswered questions, pending decisions, and anything still needed verbatim out of the range. Use normal approval when required; do not bypass a refusal.',
     '- If no safe worthwhile range can be identified, continue the task normally and revisit at a later safe pause.',
-    '- If the user declined a compaction or asked you not to retry, ignore this and reply.',
+    '- If the user declined compaction or asked you not to retry, do not attempt it again; continue or reply as appropriate.',
     '</span-compaction-reminder>',
   ].join('\n')
 }
@@ -213,6 +217,7 @@ const nudgeConfig = z.object({
   strongRatio: z.number(),
   minTokens: z.number().step(1).min(0),
   everySteps: z.number().step(1).min(1),
+  strongRepeats: z.number().step(1).min(1).max(10),
   windowRules: nudgeWindowRulesSchema,
 })
 
@@ -358,12 +363,29 @@ export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfi
   // A lookup cannot determine semantic safety. Cool down repeated reminders
   // until both the step interval and pressure growth justify another check.
   const checked = new WeakMap<Agent, NudgeState>()
+  // Checks and blocked calls do not truncate an active burst.
+  let strongBursts = new WeakMap<Agent, number>()
+  type Escalation = { turn: number; session: Session; work: boolean; compacted: boolean; denied: Set<symbol>; deniedNames: Set<string>; dispatched: Set<symbol> }
+  let escalations = new WeakMap<Agent, Escalation>()
+  let escalationBursts = new WeakMap<Agent, number>()
+  let successfulCompactions = new WeakSet<Agent>()
+  const lastSessions = new WeakMap<Agent, Session>()
+  const stepEpochs = new WeakMap<Agent, number>()
+  const askedTurns = new WeakMap<Session, number>()
+  const pendingQuestions = new Map<Session, AbortController>()
   let lockGeneration = 0
   let enabledGeneration = 0
   // Loader emits this on the owning fiber after committing volatile references.
   const offConfig = ctx.on('loader/volatile-update', () => {
     const current = typeof raw === 'function' ? raw() : raw
-    if (current.enabled === false) enabledGeneration++
+    if (current.enabled === false) {
+      enabledGeneration++
+      strongBursts = new WeakMap()
+      escalations = new WeakMap()
+      escalationBursts = new WeakMap()
+      successfulCompactions = new WeakSet()
+      for (const controller of pendingQuestions.values()) controller.abort()
+    }
     if (current.enabled === false || current.enforce !== true) {
       locks = new WeakMap()
       lockGeneration++
@@ -379,6 +401,11 @@ export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfi
       return
     }
     if (exec.name === 'compact_targets' || exec.name === 'compact') return
+    const escalation = escalations.get(exec.agent as Agent)
+    if (escalation !== undefined) {
+      if (typeof exec.token === 'symbol') escalation.denied.add(exec.token)
+      else escalation.deniedNames.add(exec.name)
+    }
     // PTC exposes only run_code to the model, so denying it indefinitely would
     // make even the two compaction tools unreachable. Deny this call, but let
     // the next step proceed; never admit arbitrary code through the guard.
@@ -390,8 +417,33 @@ export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfi
     }
     return 'Context pressure: this call was blocked and did not execute. Check compact_targets and compact only if you can identify a safe worthwhile range with verified boundaries; otherwise continue normally. You may retry this call on the next step.'
   })
-  const offResult = ctx.on('tools/result', (exec) => {
+  // A result alone can describe a guard or pre-execute denial, not execution.
+  // Associate dispatch with this exact escalation and immutable call token.
+  const offExecute = ctx.on('tools/execute', (exec, next) => {
+    if (exec.agent !== undefined && typeof exec.token === 'symbol') {
+      escalations.get(exec.agent as Agent)?.dispatched.add(exec.token)
+    }
+    return next()
+  }, { global: true })
+  const offResult = ctx.on('tools/result', (exec, result) => {
     if (exec.agent === undefined) return
+    const escalation = escalations.get(exec.agent as Agent)
+    const dispatched = typeof exec.token === 'symbol' && escalation?.dispatched.delete(exec.token) === true
+    if (exec.name === 'compact' && !result.isError && result.value !== null
+      && typeof result.value === 'object' && !Array.isArray(result.value) && result.value.ok === true) {
+      successfulCompactions.add(exec.agent as Agent)
+    }
+    if (escalation !== undefined) {
+      if (exec.name === 'compact' && !result.isError && result.value !== null
+        && typeof result.value === 'object' && !Array.isArray(result.value) && result.value.ok === true) {
+        escalation.compacted = true
+      } else if (dispatched && !(result.isError && (result.error.info?.name === 'ApprovalError' || result.error.info?.code === 'ABORTED_BEFORE_DISPATCH'))
+        && exec.name !== 'compact' && exec.name !== 'compact_targets' && exec.name !== 'run_code'
+        && !escalation.denied.has(exec.token)
+        && !escalation.deniedNames.has(exec.name)) {
+        escalation.work = true
+      }
+    }
     if (exec.name === 'compact_targets' || exec.name === 'compact') {
       const previous = readings.get(exec.agent as Agent)
       if (previous !== undefined) {
@@ -423,11 +475,17 @@ export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfi
     const asked = pendingCompactAsks.get(event.data.id)
     if (asked === undefined) return
     pendingCompactAsks.delete(event.data.id)
-    if (event.data.outcome === 'rejected') rejectedTurns.set(asked, sessionTurns.get(asked) ?? -1)
+    if (event.data.outcome === 'rejected') {
+      rejectedTurns.set(asked, sessionTurns.get(asked) ?? -1)
+      pendingQuestions.get(asked)?.abort()
+    }
   }, { global: true })
 
   const offStep = ctx.on('agent/pre-step', async (payload, next): Promise<PreStepDecision> => {
+    const epoch = (stepEpochs.get(payload.agent) ?? 0) + 1
+    stepEpochs.set(payload.agent, epoch)
     const decision = await next()
+    if (stepEpochs.get(payload.agent) !== epoch) return decision
     const parsed = nudgeConfig(typeof raw === 'function' ? raw() : raw)
     const config: ResolvedNudgeConfig = {
       enabled: parsed.enabled ?? true,
@@ -436,31 +494,156 @@ export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfi
       strongRatio: parsed.strongRatio ?? DEFAULT_NUDGE_STRONG_RATIO,
       minTokens: parsed.minTokens ?? DEFAULT_NUDGE_MIN_TOKENS,
       everySteps: parsed.everySteps ?? DEFAULT_NUDGE_EVERY_STEPS,
+      strongRepeats: parsed.strongRepeats ?? DEFAULT_NUDGE_STRONG_REPEATS,
       windowRules: parsed.windowRules,
     }
     const agent = payload.agent
-    const turnStart = lastTurns.get(agent) !== payload.turn
-    if (turnStart) checked.delete(agent)
+    // Concurrent or replacement steps invalidate an outstanding decision.
+    pendingQuestions.get(agent.session)?.abort()
+    const previousSession = lastSessions.get(agent)
+    if (previousSession !== undefined && previousSession !== agent.session) {
+      pendingQuestions.get(previousSession)?.abort()
+      states.delete(agent)
+      readings.delete(agent)
+      successfulCompactions.delete(agent)
+    }
+    const turnStart = previousSession !== agent.session || lastTurns.get(agent) !== payload.turn
+    if (turnStart) {
+      checked.delete(agent)
+      strongBursts.delete(agent)
+      escalations.delete(agent)
+      escalationBursts.delete(agent)
+      pendingQuestions.get(agent.session)?.abort()
+    }
     const lock = locks.get(agent)
     if (!config.enabled || !config.enforce || turnStart || lock?.settled || rejectedTurns.get(agent.session) === payload.turn) {
       locks.delete(agent)
     }
     if (decision.kind !== 'enter' || payload.signal.aborted) return decision
+    lastSessions.set(agent, agent.session)
     lastTurns.set(agent, payload.turn)
     sessionTurns.set(agent.session, payload.turn)
-    if (!config.enabled) return decision
+    if (!config.enabled) {
+      strongBursts.delete(agent)
+      return decision
+    }
+    if (successfulCompactions.has(agent)) {
+      successfulCompactions.delete(agent)
+      escalationBursts.delete(agent)
+    }
+    if (rejectedTurns.get(agent.session) === payload.turn) strongBursts.delete(agent)
+    let escalation = escalations.get(agent)
+    if (escalation && (escalation.session !== agent.session || escalation.turn !== payload.turn
+      || escalation.compacted || rejectedTurns.get(agent.session) === payload.turn)) {
+      escalations.delete(agent)
+      escalation = undefined
+    }
+    if ((strongBursts.get(agent) ?? 0) >= config.strongRepeats) {
+      strongBursts.delete(agent)
+      const reading = readings.get(agent)
+      if (reading !== undefined) checked.set(agent, reading)
+    }
     const generation = lockGeneration
     const enabledAtStart = enabledGeneration
     const stillEnabled = (): boolean => enabledGeneration === enabledAtStart
+      && stepEpochs.get(agent) === epoch
       && (typeof raw === 'function' ? raw() : raw).enabled !== false
     let pressure: { nudge: boolean; reason: NudgeReason | undefined; tokens: number; window: number | undefined; ratio: number }
     try {
-      pressure = await shouldNudge(ctx, agent, payload, config, turnStart, checked.get(agent), stillEnabled)
+      pressure = await shouldNudge(ctx, agent, payload, config, turnStart,
+        strongBursts.has(agent) ? undefined : checked.get(agent), stillEnabled)
     } catch {
-      // Never break a step because the nudge could not price the model.
+      // A missed step breaks the consecutive sequence; preserve any check cooldown.
+      if (stepEpochs.get(agent) === epoch) {
+        strongBursts.delete(agent)
+        escalations.delete(agent)
+        escalationBursts.delete(agent)
+      }
       return decision
     }
-    if (!pressure.nudge || payload.signal.aborted || !stillEnabled()) return decision
+    const latestConfig = nudgeConfig(typeof raw === 'function' ? raw() : raw)
+    const effective = nudgeConfigForWindow({ ...config, ...latestConfig }, pressure.window)
+    const high = effective.strongRatio > 0 && pressure.window !== undefined && pressure.window > 0
+      && pressure.tokens >= effective.minTokens && pressure.tokens >= pressure.window * effective.strongRatio
+      && pressure.tokens >= pressure.window * effective.ratio
+    if (!high) {
+      escalations.delete(agent)
+      escalationBursts.delete(agent)
+      escalation = undefined
+    }
+    if (escalation?.work && high && askedTurns.get(agent.session) !== payload.turn
+      && !pendingQuestions.has(agent.session)) {
+      // ask() enforces exact live ordinary-session ownership, including rejecting subagents.
+      askedTurns.set(agent.session, payload.turn)
+      const controller = new AbortController()
+      const questionSession = agent.session
+      pendingQuestions.set(questionSession, controller)
+      const abort = () => controller.abort()
+      payload.signal.addEventListener('abort', abort, { once: true })
+      if (payload.signal.aborted) controller.abort()
+      const question = '上下文压力过高，且当前智能体忽略了强提醒，是否需要发送一条用户消息进行主动提醒？'
+      const text = 'Context window pressure is too high, please compact current context now.'
+      try {
+        type Questions = { ask(request: { agent: Agent; signal: AbortSignal; questions: Array<{ id: string; question: string; detail: string; options: Array<{ label: string }>; intent: { kind: 'approval'; approve: string; reject: string; display: { question: { en: string; zh: string }; detail: { en: string; zh: string }; approve: { en: string; zh: string } } } }> }): Promise<{ answers: Array<{ id: string; selected: string[]; custom?: string }> }> }
+        const service = (ctx as unknown as { get(name: string): Questions | undefined }).get('userQuestions')
+        if (service !== undefined && typeof service.ask === 'function') {
+          const detail = '由插件发送主动提醒。'
+          const answer = await service.ask({ agent, signal: controller.signal, questions: [{ id: 'span-compaction-pressure-confirm', question, detail, options: [{ label: '不用了' }, { label: '确定' }], intent: { kind: 'approval', approve: '确定', reject: '不用了', display: { question: { en: 'Context pressure is high and the agent ignored strong reminders. Send a user message as a proactive reminder?', zh: question }, detail: { en: 'The plugin will send a proactive reminder.', zh: detail }, approve: { en: 'Confirm', zh: '确定' } } } }] })
+          const item = answer?.answers?.[0]
+          if (answer?.answers?.length === 1 && item?.id === 'span-compaction-pressure-confirm'
+            && item.selected?.length === 1 && item.selected[0] === '确定' && item.custom === undefined
+            && !controller.signal.aborted && !payload.signal.aborted && stillEnabled()
+            && escalations.get(agent) === escalation && !escalation.compacted
+            && agent.session === escalation.session && lastTurns.get(agent) === payload.turn
+            && rejectedTurns.get(agent.session) !== payload.turn) {
+            const info = await ctx.llm.resolveModelInfo(payload.modelSelection.provider, payload.modelSelection.model, controller.signal)
+            const now = ctx.tokenMeter.measure(agent.session).totalTokens
+            const currentConfig = nudgeConfig(typeof raw === 'function' ? raw() : raw)
+            const current = nudgeConfigForWindow({ ...config, ...currentConfig }, info.context?.contextWindow)
+            const window = info.context?.contextWindow
+            if (!controller.signal.aborted && !payload.signal.aborted && stillEnabled() && escalations.get(agent) === escalation
+              && !escalation.compacted && agent.session === escalation.session && lastTurns.get(agent) === payload.turn
+              && rejectedTurns.get(agent.session) !== payload.turn && window !== undefined && window > 0
+              && current.strongRatio > 0 && now >= current.minTokens && now >= window * current.ratio && now >= window * current.strongRatio) {
+              const reminder = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'dsh-span-compaction', form: 'confirmed-reminder', summary: 'user-approved plugin reminder' } })
+              return { ...decision, messages: [...decision.messages, reminder] }
+            }
+          }
+        }
+      } catch { /* Optional question service, cancellation and failures must not stop the agent. */ }
+      finally {
+        payload.signal.removeEventListener('abort', abort)
+        if (pendingQuestions.get(questionSession) === controller) pendingQuestions.delete(questionSession)
+        if (escalations.get(agent) === escalation) escalations.delete(agent)
+      }
+    } else if (escalation) {
+      escalation.denied.clear()
+      escalation.deniedNames.clear()
+      escalation.dispatched.clear()
+    }
+    if (!stillEnabled() || payload.signal.aborted) return decision
+    if (!pressure.nudge || payload.signal.aborted || !stillEnabled()) {
+      strongBursts.delete(agent)
+      escalationBursts.delete(agent)
+      return decision
+    }
+    if (pressure.reason === 'strong') {
+      const count = (strongBursts.get(agent) ?? 0) + 1
+      const escalationCount = (escalationBursts.get(agent) ?? 0) + 1
+      escalationBursts.set(agent, escalationCount)
+      if (count >= config.strongRepeats) {
+        strongBursts.delete(agent)
+        if (escalationCount >= config.strongRepeats && askedTurns.get(agent.session) !== payload.turn) escalations.set(agent, { turn: payload.turn, session: agent.session, work: false, compacted: false, denied: new Set(), deniedNames: new Set(), dispatched: new Set() })
+        escalationBursts.delete(agent)
+        const reading = readings.get(agent)
+        if (reading !== undefined) checked.set(agent, reading)
+      } else {
+        strongBursts.set(agent, count)
+      }
+    } else {
+      strongBursts.delete(agent)
+      escalationBursts.delete(agent)
+    }
     const current = typeof raw === 'function' ? raw() : raw
     if (generation === lockGeneration && config.enforce && current.enforce === true && current.enabled !== false
       && turnStart && payload.step === 1 && pressure.reason === 'strong'
@@ -470,7 +653,9 @@ export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfi
     }
 
     const facts = { tokens: pressure.tokens, window: pressure.window, ratio: pressure.ratio }
-    const text = pressure.reason === 'strong'
+    const text = rejectedTurns.get(agent.session) === payload.turn
+      ? `<span-compaction-reminder>\nContext pressure: ${pressureReading(facts)}. The user declined compaction; do not retry it in this turn. Continue the task normally.\n</span-compaction-reminder>`
+      : pressure.reason === 'strong'
       ? buildStrongReminder(facts)
       : pressure.reason === 'turn'
         ? buildTurnReminder(facts)
@@ -492,9 +677,12 @@ export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfi
 
   return () => {
     enabledGeneration++
+    for (const controller of pendingQuestions.values()) controller.abort()
+    pendingQuestions.clear()
     offStep()
     offConfig()
     offApproval()
+    offExecute()
     offResult()
     offGuard()
     pendingCompactAsks.clear()

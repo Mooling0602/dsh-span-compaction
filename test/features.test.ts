@@ -5,7 +5,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { buildReminder, buildStrongReminder, buildTurnReminder, nudgePressure, nextStepCounter, nudgeConfigForWindow, nudgeWindowRulesSchema } from '../src/nudge.ts'
+import { buildReminder, buildStrongReminder, buildTurnReminder, nudgePressure, nextStepCounter, nudgeConfigForWindow, nudgeWindowRulesSchema, DEFAULT_NUDGE_STRONG_REPEATS } from '../src/nudge.ts'
 import type { NudgeConfig, NudgeState } from '../src/nudge.ts'
 import { planRangeBlocks } from '../src/compress-tool.ts'
 
@@ -38,8 +38,15 @@ const cfg = (over: Partial<Required<NudgeConfig>> = {}): Required<NudgeConfig> =
   strongRatio: 0.25,
   minTokens: 50_000,
   everySteps: 8,
+  strongRepeats: 3,
   windowRules: [],
   ...over,
+})
+
+test('strong repeat default is three and window rules preserve its configured value', () => {
+  assert.equal(DEFAULT_NUDGE_STRONG_REPEATS, 3)
+  const config = cfg({ strongRepeats: 10, windowRules: [{ maxWindowTokens: 1000, ratio: 0.2, strongRatio: 0.5, minTokens: 0 }] })
+  assert.equal(nudgeConfigForWindow(config, 1000).strongRepeats, 10)
 })
 
 test('window rules validate all fields and reject duplicates or inverted thresholds', () => {
@@ -217,15 +224,20 @@ test('the interval reminder compacts at a safe pause instead of waiting for the 
   assert.doesNotMatch(text, /Compact now, in this turn/)
 })
 
-test('the strong reminder requires verified safe boundaries and permits deferral', () => {
+test('the strong reminder prioritizes a safe attempt after the current edit', () => {
   const text = buildStrongReminder({ tokens: 1, window: 2, ratio: 0.2 })
-  assert.match(text, /suggestions are not proof that a range is safe/)
+  assert.match(text, /Prioritize a compaction attempt now/)
+  assert.match(text, /finish the current edit to a coherent state, then check for a safe range before starting another edit or other work/)
+  assert.match(text, /If you are not editing a file, check now/)
+  assert.match(text, /Call compact_targets, then call compact/)
+  assert.match(text, /Candidate suggestions are not proof of safety/)
   assert.match(text, /Never guess sequence numbers/)
   assert.match(text, /unanswered questions, pending decisions/)
   assert.match(text, /Keep the current request, unresolved work/)
   assert.doesNotMatch(text, /compact the current task/)
   assert.match(text, /continue the task normally and revisit at a later safe pause/)
-  assert.match(text, /If the user declined a compaction or asked you not to retry/)
+  assert.match(text, /If the user declined compaction or asked you not to retry/)
+  assert.match(text, /Use normal approval when required/)
 })
 
 test('the turn reminder compacts before the new task starts', () => {
