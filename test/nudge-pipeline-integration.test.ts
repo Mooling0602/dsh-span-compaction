@@ -81,8 +81,7 @@ for (const mode of ['success', 'guard', 'failure'] as const) {
         const content = message.content[0]
         assert.equal(content?.type, 'text')
         assert.equal(content.text, 'Context window pressure is too high, please compact current context now.')
-        assert.equal(message.source?.kind, 'dsh-span-compaction')
-        assert.equal(message.source.form, 'confirmed-reminder')
+        assert.deepEqual(message.source, { kind: 'user' })
       }
     } finally { f.dispose() }
   })

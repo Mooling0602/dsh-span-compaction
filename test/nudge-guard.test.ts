@@ -78,7 +78,7 @@ async function exhaust(h: ReturnType<typeof host>, a: ReturnType<ReturnType<type
   await h.step(a, 1, 4)
 }
 
-test('only later work after three reminders asks once and confirmed message identifies plugin source', async () => {
+test('only later work after three reminders asks once and confirmed message is a plain user message', async () => {
   const h = host(false, 3); const a = h.agent()
   h.setAsk(async () => answer(['确定']))
   try {
@@ -97,9 +97,9 @@ test('only later work after three reminders asks once and confirmed message iden
     assert.equal(h.questions.length, 1)
     assert.equal(h.questions[0].questions[0].question, '上下文压力过高，且当前智能体忽略了强提醒，是否需要发送一条用户消息进行主动提醒？')
     assert.deepEqual(h.questions[0].questions[0].options.map((option: any) => option.label), ['不用了', '确定'])
+    assert.equal(decision.messages[0].role, 'user')
     assert.equal(decision.messages[0].content[0].text, 'Context window pressure is too high, please compact current context now.')
-    assert.equal(decision.messages[0].source.kind, 'dsh-span-compaction')
-    assert.equal(decision.messages[0].source.form, 'confirmed-reminder')
+    assert.deepEqual(decision.messages[0].source, { kind: 'user' })
     h.result(a, 'read', {})
     await h.step(a, 1, 7)
     assert.equal(h.questions.length, 1)
@@ -114,7 +114,7 @@ for (const count of [1, 3]) {
       h.result(a, 'read', {})
       const decision = await h.step(a, 1, count + 1)
       assert.equal(h.questions.length, 1)
-      assert.equal(decision.messages[0].source.form, 'confirmed-reminder')
+      assert.equal(decision.messages[0].source.kind, 'user')
     } finally { h.dispose() }
   })
 }
@@ -229,7 +229,7 @@ test('guarded work in the final reminder batch never counts as executed', async 
     await h.step(a, 1, 2)
     assert.equal(h.questions.length, 0)
     h.result(a, 'read', {})
-    assert.equal((await h.step(a, 1, 3)).messages[0].source.form, 'confirmed-reminder')
+    assert.equal((await h.step(a, 1, 3)).messages[0].source.kind, 'user')
   } finally { h.dispose() }
 })
 
@@ -242,7 +242,7 @@ test('disabling strong reminders before or during confirmation prevents promptin
       if (timing === 'during-lookup') h.setResolver(async () => { h.setStrongRatio(0); return { context: { contextWindow: 1000 } } })
       h.setAsk(async () => { if (timing === 'during-question') h.setStrongRatio(0); return answer(['确定']) })
       const decision = await h.step(a, 1, 5)
-      assert.equal(decision.messages.filter((message: any) => message.source.form === 'confirmed-reminder').length, 0)
+      assert.equal(decision.messages.filter((message: any) => message.source.kind === 'user').length, 0)
       assert.equal(h.questions.length, timing === 'during-question' ? 1 : 0)
     } finally { h.dispose() }
   }
@@ -259,7 +259,7 @@ test('PTC nested work triggers but lookup-only and outer run_code do not', async
     assert.equal(h.questions.length, 0)
     h.result(a, 'read', {}, false, true)
     h.result(a, 'run_code', {})
-    assert.equal((await h.step(a, 1, 6)).messages[0].source.form, 'confirmed-reminder')
+    assert.equal((await h.step(a, 1, 6)).messages[0].source.kind, 'user')
     assert.equal(h.questions.length, 1)
   } finally { h.dispose() }
 })
@@ -299,7 +299,7 @@ test('PTC nested tool body failure counts after dispatch', async () => {
     await h.step(a, 1)
     h.result(a, 'read', undefined, true, true)
     h.result(a, 'run_code', {})
-    assert.equal((await h.step(a, 1, 2)).messages[0].source.form, 'confirmed-reminder')
+    assert.equal((await h.step(a, 1, 2)).messages[0].source.kind, 'user')
   } finally { h.dispose() }
 })
 
@@ -322,7 +322,7 @@ test('parallel same-name calls use tokens to isolate a denied call from dispatch
     h.setEnforce(false)
     h.result(a, 'read', undefined, true, false, false, false, blocked)
     h.result(a, 'read', {}, false, false, false, true, allowed)
-    assert.equal((await h.step(a, 1, 2)).messages[0].source.form, 'confirmed-reminder')
+    assert.equal((await h.step(a, 1, 2)).messages[0].source.kind, 'user')
   } finally { h.dispose() }
 })
 
@@ -341,7 +341,7 @@ test('stale model lookup cannot delete the newer step burst', async () => {
     await stale
     await h.step(a, 1, 3); await h.step(a, 1, 4)
     h.result(a, 'read', {})
-    assert.equal((await h.step(a, 1, 5)).messages[0].source.form, 'confirmed-reminder')
+    assert.equal((await h.step(a, 1, 5)).messages[0].source.kind, 'user')
   } finally { h.dispose() }
 })
 
@@ -358,7 +358,7 @@ test('stale question completion does not remove a newer turn escalation', async 
     await h.step(a, 2); h.result(a, 'read', {})
     release(answer(['确定']))
     assert.equal((await stale).messages.length, 0)
-    assert.equal((await h.step(a, 2, 2)).messages[0].source.form, 'confirmed-reminder')
+    assert.equal((await h.step(a, 2, 2)).messages[0].source.kind, 'user')
     assert.equal(h.questions.length, 2)
   } finally { h.dispose() }
 })

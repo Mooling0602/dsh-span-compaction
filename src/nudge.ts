@@ -40,7 +40,7 @@ declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'dsh-span-compaction': {
       kind: 'dsh-span-compaction'
-      form: 'nudge' | 'confirmed-reminder'
+      form: 'nudge'
       summary: string
     }
   }
@@ -605,7 +605,9 @@ export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfi
               && !escalation.compacted && agent.session === escalation.session && lastTurns.get(agent) === payload.turn
               && rejectedTurns.get(agent.session) !== payload.turn && window !== undefined && window > 0
               && current.strongRatio > 0 && now >= current.minTokens && now >= window * current.ratio && now >= window * current.strongRatio) {
-              const reminder = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'dsh-span-compaction', form: 'confirmed-reminder', summary: 'user-approved plugin reminder' } })
+              // The user approved this reminder, so send it as a plain user
+              // message instead of plugin-attributed injected context.
+              const reminder = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
               return { ...decision, messages: [...decision.messages, reminder] }
             }
           }
