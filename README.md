@@ -107,8 +107,8 @@ Two tools are registered globally by the shallowest plugin entry:
 | `compact_targets` | Report total context and suggested structurally balanced ranges and single nodes from earlier turns. When enabled, separate current-turn suggestions cover older steps while retaining the user request and recent steps. Suggestions are not a semantic safety guarantee; `compact` accepts other balanced ranges too. |
 | `compact` | Commit any chosen range using a summary the model writes in the `summary` argument, via the native compaction transaction. One large completed block beats many small nodes; a span smaller than its summary is a net loss. |
 
-The model-written summary is fed to `BasicCompactionEngine.summarize()` through a
-one-shot per-agent queue, so the full commit path (balance checks, shrink check,
+The model-written summary is fed to `BasicCompactionEngine.compactRegion()` through a
+per-call scoped `summarize` binding, so the full commit path (balance checks, shrink check,
 checkpoint framing, surface replace) still runs — but no extra LLM request is
 issued just to condense history. This is what avoids the oversized-summary
 request that fails on strict proxies. The automatic engine and `/compact` are

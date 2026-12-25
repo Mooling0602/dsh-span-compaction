@@ -167,8 +167,6 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
     spanBudgetTokens;
     /** Saved pressure threshold, read on every pressure check rather than once. */
     thresholdRatio;
-    /** One-shot, model-written summaries keyed by the agent that requested them. */
-    modelSummaries = new WeakMap();
     constructor(ctx, config = {}) {
         // These keys belong to this plugin, not to the stock engine, and the stock
         // resolver rejects keys it does not know.
@@ -222,26 +220,6 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
         }
     }
     /**
-     * Use a model-authored summary when one has been queued for this agent by
-     * `compactRangeWithSummary`; otherwise fall back to the stock LLM summarizer.
-     * The model-written path still goes through `compactSurfaceRegion`'s full
-     * commit, shrink check and checkpoint framing.
-     */
-    async summarize(input, agent, signal) {
-        const authored = this.modelSummaries.get(agent);
-        if (authored !== undefined) {
-            this.modelSummaries.delete(agent);
-            this.ctx.logger.info(`span compaction: using model-authored summary (${authored.length} chars) for ${agent.session.id}`);
-            return {
-                summary: [{ type: 'text', text: authored }],
-                provider: 'model',
-                model: 'model-authored',
-                rawOutput: [{ type: 'text', text: authored }],
-            };
-        }
-        return super.summarize(input, agent, signal);
-    }
-    /**
      * Compact an exact surface range with a summary written by the model itself.
      * Unlike `compactRegion`, this does not narrow the range: the authored summary
      * describes precisely the span the model selected.
@@ -253,17 +231,32 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
      * @param signal - cancellation forwarded to the commit transaction.
      */
     async compactRangeWithSummary(start, end, agent, summary, signal) {
-        this.modelSummaries.set(agent, summary);
-        try {
-            // Call the grandparent implementation directly to skip span narrowing.
-            // super.compactRegion would re-enter this class's narrowed override.
-            return await BasicCompactionEngine.prototype.compactRegion.call(this, start, end, agent, signal);
-        }
-        finally {
-            // Clear any summary left behind by a failed transaction so a later
-            // automatic compaction never consumes a stale model-authored summary.
-            this.modelSummaries.delete(agent);
-        }
+        // Bind the static summary to this call only. A per-agent WeakMap lets
+        // concurrent or reentrant calls overwrite or clear an active transaction's
+        // summary, which could silently fall back to an auxiliary LLM request; an
+        // ambient AsyncLocalStorage or receiver-identity check also breaks across
+        // derived passes or Cordis proxy re-wrapping. A per-call scope carrying its
+        // own summarize closure avoids shared state and has no LLM fallback path.
+        const logger = this.ctx.logger;
+        const scope = Object.create(this);
+        Object.defineProperty(scope, 'summarize', {
+            configurable: true,
+            enumerable: false,
+            writable: false,
+            value: async (_input, owner) => {
+                logger.info(`span compaction: using model-authored summary (${summary.length} chars) for ${owner.session.id}`);
+                return {
+                    summary: [{ type: 'text', text: summary }],
+                    provider: 'model',
+                    model: 'model-authored',
+                    rawOutput: [{ type: 'text', text: summary }],
+                };
+            },
+        });
+        // Call the grandparent implementation directly to skip span narrowing.
+        // Its regionDependencies arrow resolves summarize on this per-call scope,
+        // while the native lock, checks, framing and commit stay unchanged.
+        return await BasicCompactionEngine.prototype.compactRegion.call(scope, start, end, agent, signal);
     }
     /**
      * Compact at most one budget-sized balanced prefix of the requested range.
