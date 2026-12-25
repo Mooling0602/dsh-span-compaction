@@ -14,6 +14,7 @@ import { mountHooks, type HooksConfig } from './hooks.ts'
 import { installLiveBudget, readLive, type LiveValue } from './live-config.ts'
 import { installToolGate, type ApprovalConfig } from './approval.ts'
 import { conflictError, incompatiblePlugins } from './conflicts.ts'
+import { installDebugCommand } from './debug-command.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -100,6 +101,7 @@ export default class SpanCompaction {
       // are global, so exactly one entry may mount them. `tools` is optional in
       // this composition: without it the engine still compacts.
       const hooks = config as HooksConfig
+      installDebugCommand(ctx, hooks)
       // The gate is global like the tools: `compact` waits for consent and
       // `compact_targets` bypasses downstream policy (such as Auto review) from
       // whichever preset's engine would otherwise handle the call.

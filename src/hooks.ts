@@ -40,6 +40,8 @@ export interface HooksConfig {
   nudgeWindowRules?: LiveValue<NudgeWindowRule[]>
   /** Admitted steps between two reminders. */
   nudgeEverySteps?: LiveValue<number>
+  /** Whether the debug preview command is offered. */
+  debugEnabled?: LiveValue<boolean>
 }
 
 /**

@@ -94,6 +94,7 @@ const FIELDS: SpanFieldStates = {
   nudgeEverySteps: { text: '8', overridden: false, invalid: false },
   approveCompact: { text: 'on', overridden: false, invalid: false },
   exemptTargets: { text: 'on', overridden: false, invalid: false },
+  debugEnabled: { text: 'off', overridden: false, invalid: false },
   nudgeWindowRules: { text: '[]', overridden: false, invalid: false },
 }
 
@@ -149,6 +150,8 @@ test('every field is drawn with its own copy', () => {
   assert.match(markup, /提醒间隔步数/)
   assert.match(markup, /压缩前请求确认/)
   assert.match(markup, /候选列表免审查/)
+  assert.match(markup, /打开调试功能/)
+  assert.match(markup, /只预览压力确认弹窗/)
   assert.match(markup, /默认 160,000/)
 })
 
@@ -164,7 +167,7 @@ test('numbers render as inputs holding the stored value', () => {
 
 test('booleans render as switches reflecting the staged value', () => {
   const markup = render()
-  assert.equal((markup.match(/type="checkbox"/g) ?? []).length, 6)
+  assert.equal((markup.match(/type="checkbox"/g) ?? []).length, 7)
   assert.match(markup, /aria-label="推荐当前轮次较早片段" readOnly=""\/>/)
   assert.match(markup, /aria-label="强提醒工具拦截" readOnly=""\/>/)
   const onMarkup = render({ fields: { nudgeEnforce: { text: 'on', overridden: true, invalid: false } } })
@@ -172,6 +175,8 @@ test('booleans render as switches reflecting the staged value', () => {
   assert.match(markup, /aria-label="压缩工具" readOnly="" checked=""/)
   assert.match(markup, /aria-label="上下文压力提醒" readOnly=""\/>/)
   assert.doesNotMatch(markup, /aria-label="上下文压力提醒" readOnly="" checked/)
+  assert.match(markup, /aria-label="打开调试功能" readOnly=""\/>/)
+  assert.doesNotMatch(markup, /aria-label="打开调试功能" readOnly="" checked/)
 })
 
 test('an overridden switch offers the same badge and reset as a field', () => {

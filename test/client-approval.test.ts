@@ -3,134 +3,145 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { build } from 'esbuild'
 
-type Element = { type: string; props: Record<string, any> }
+type LocalizedText = { en: string; [locale: string]: string }
 type Snapshot = { channel: 'waterfall' | 'rpc' | 'none'; closed: boolean }
-const hooks: any[] = []
-let cursor = 0
-let cleanup: (() => void) | undefined
-const react = {
-  useState(initial: unknown) {
-    const i = cursor++
-    if (!(i in hooks)) hooks[i] = initial
-    return [hooks[i], (value: unknown) => { hooks[i] = value }]
-  },
-  useRef(initial: unknown) {
-    const i = cursor++
-    if (!(i in hooks)) hooks[i] = { current: initial }
-    return hooks[i]
-  },
-  useEffect(callback: () => () => void) { cursor++; if (!cleanup) cleanup = callback() },
-  useSyncExternalStore(_subscribe: unknown, getSnapshot: () => Snapshot) { cursor++; return getSnapshot() },
-}
-const jsx = { jsx: (type: string, props: object) => ({ type, props }), jsxs: (type: string, props: object) => ({ type, props }) }
 const result = await build({ entryPoints: ['src/client/pressure-approval.tsx'], bundle: true, write: false, platform: 'node', format: 'cjs', jsx: 'automatic', external: ['react', 'react/jsx-runtime'] })
 const module = { exports: {} as any }
 new Function('module', 'exports', 'require', result.outputFiles[0]!.text)(module, module.exports, (id: string) => {
-  if (id === 'react') return react
-  if (id === 'react/jsx-runtime') return jsx
   throw new Error(`unexpected module ${id}`)
 })
 const { PRESSURE_CONFIRM_ID, selectPressureApproval, PressureApproval, mountPressureApproval } = module.exports
 
-function fixture() {
+function question(overrides: Record<string, unknown> = {}) {
+  return {
+    id: PRESSURE_CONFIRM_ID,
+    question: '中文问题',
+    detail: '中文说明',
+    options: [{ label: '不用了' }, { label: '确定' }],
+    intent: {
+      kind: 'approval' as const,
+      approve: '确定',
+      reject: '不用了',
+      display: {
+        question: { en: 'Confirm the reminder?', zh: '中文问题' },
+        detail: { en: 'English detail', zh: '中文说明' },
+        approve: { en: 'Confirm', zh: '确定' },
+      },
+    },
+    ...overrides,
+  }
+}
+
+function fixture(itemOverrides: Record<string, unknown> = {}) {
   let snapshot: Snapshot = { channel: 'waterfall', closed: false }
   const calls: any[] = []
   let action: (value: any) => Promise<void> = async () => {}
   const pending = {
     kind: 'question', key: 'test-question',
-    questions: [{ id: PRESSURE_CONFIRM_ID, question: '中文问题', detail: '不得展示的英文正文', options: [{ label: '不用了' }, { label: '确定' }], intent: { kind: 'approval', approve: '确定', reject: '不用了' } }],
-    subscribe: () => () => {}, getSnapshot: () => snapshot,
+    questions: [question(itemOverrides)],
+    getSnapshot: () => snapshot,
     answer: (value: any) => { calls.push(value); return action(value) },
   }
   return { pending, calls, setSnapshot: (value: Snapshot) => { snapshot = value }, setAction: (value: typeof action) => { action = value } }
 }
-function render(pending: ReturnType<typeof fixture>['pending']): Element {
-  cursor = 0
-  const wrapper = PressureApproval({ matched: selectPressureApproval({ pendingInteraction: pending }) })
-  return wrapper.type(wrapper.props)
+
+function renderCard(pending: ReturnType<typeof fixture>['pending'], resolveText?: (text: LocalizedText) => string) {
+  const calls: { name: string; props: Record<string, any> }[] = []
+  const matched = selectPressureApproval({ pendingInteraction: pending })
+  assert.ok(matched)
+  const tree = PressureApproval({
+    matched,
+    ...(resolveText === undefined ? {} : { resolveText }),
+    renderFactorySlot: (name: string, props: Record<string, any>) => {
+      calls.push({ name, props })
+      return 'official-card'
+    },
+  })
+  return { tree, calls }
 }
-function buttons(element: Element): Element[] {
-  const nodes: Element[] = []
-  const visit = (value: any) => {
-    if (!value || typeof value !== 'object') return
-    if (Array.isArray(value)) return value.forEach(visit)
-    if (value.type === 'button') nodes.push(value)
-    visit(value.props?.children)
-  }
-  visit(element)
-  return nodes
-}
-function reset() { cleanup?.(); cleanup = undefined; hooks.length = 0; cursor = 0 }
 
 test('only the exact single two-choice question is admitted', () => {
   const f = fixture()
-  assert.ok(selectPressureApproval({ pendingInteraction: f.pending }))
+  const match = selectPressureApproval({ pendingInteraction: f.pending })
+  assert.ok(match)
+  assert.equal(match.approve, '确定')
+  assert.equal(match.reject, '不用了')
   const original = f.pending.questions[0]!
   for (const item of [
     { ...original, id: 'someone-else' }, { ...original, multiSelect: true },
     { ...original, intent: { ...original.intent, kind: 'plan-review' } },
     { ...original, intent: { ...original.intent, always: 'always' } },
+    { ...original, intent: { ...original.intent, remember: { approve: '确定', reject: '不用了' } } },
+    { ...original, intent: { ...original.intent, reject: '拒绝' } },
     { ...original, options: [...original.options, { label: '其他' }] },
+    { ...original, options: [{ label: '不用了' }] },
   ]) assert.equal(selectPressureApproval({ pendingInteraction: { ...f.pending, questions: [item] } }), null)
   assert.equal(selectPressureApproval({ pendingInteraction: { ...f.pending, questions: [original, original] } }), null)
   assert.equal(selectPressureApproval({ pendingInteraction: { ...f.pending, review: [] } }), null)
   assert.equal(selectPressureApproval({ pendingInteraction: { ...f.pending, kind: 'approval' } }), null)
+  assert.equal(selectPressureApproval({ pendingInteraction: { ...f.pending, getSnapshot: undefined } }), null)
+  assert.equal(selectPressureApproval({ pendingInteraction: { ...f.pending, answer: undefined } }), null)
 })
 
-test('the card renders only the question and exactly the two requested buttons', () => {
-  reset()
-  const tree = render(fixture().pending)
-  const text = JSON.stringify(tree)
-  assert.match(text, /中文问题/)
-  assert.doesNotMatch(text, /不得展示的英文正文/)
-  assert.deepEqual(buttons(tree).map(button => button.props.children), ['不用了', '确定'])
-  reset()
+test('delegates to the official shared approval card instead of drawing its own controls', () => {
+  const { tree, calls } = renderCard(fixture().pending, text => text.zh ?? text.en)
+  assert.equal(tree, 'official-card')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]!.name, 'conversation.approval.card')
+  const props = calls[0]!.props
+  assert.deepEqual(Object.keys(props).sort(), ['allowLabel', 'canAnswer', 'description', 'onAllow', 'onReject', 'requestKey', 'title'])
+  assert.equal(props.requestKey, 'test-question')
+  assert.equal(props.title, '中文问题')
+  assert.equal(props.description, '中文说明')
+  assert.equal(props.allowLabel, '确定')
+  assert.equal(typeof props.canAnswer, 'function')
+  assert.equal(typeof props.onAllow, 'function')
+  assert.equal(typeof props.onReject, 'function')
 })
 
-test('submissions map to original labels, block duplicates and allow retry after failure', async () => {
-  reset()
+test('the official card receives copy in the active UI locale', () => {
+  const { calls } = renderCard(fixture().pending, text => text.en)
+  assert.equal(calls[0]!.props.title, 'Confirm the reminder?')
+  assert.equal(calls[0]!.props.description, 'English detail')
+  assert.equal(calls[0]!.props.allowLabel, 'Confirm')
+})
+
+test('without localized intent copy the card falls back to the question text', () => {
+  const { calls } = renderCard(fixture({ intent: { kind: 'approval', approve: '确定', reject: '不用了' } }).pending, text => text.en)
+  assert.equal(calls[0]!.props.title, '中文问题')
+  assert.equal(calls[0]!.props.description, '中文说明')
+  assert.equal(calls[0]!.props.allowLabel, '确定')
+})
+
+test('answer actions keep the original labels and follow the question channel', async () => {
   const f = fixture()
-  let reject!: (error: Error) => void
-  f.setAction(() => new Promise((_, fail) => { reject = fail }))
-  let tree = render(f.pending)
-  buttons(tree)[1]!.props.onClick(); buttons(tree)[0]!.props.onClick()
-  assert.deepEqual(f.calls, [{ answers: [{ id: PRESSURE_CONFIRM_ID, selected: ['确定'] }] }])
-  assert.ok(buttons(render(f.pending)).every(button => button.props.disabled))
-  reject(new Error('disconnected'))
-  await new Promise(resolve => setImmediate(resolve))
-  tree = render(f.pending)
-  assert.match(JSON.stringify(tree), /提交失败/)
-  f.setAction(async () => {})
-  buttons(tree)[0]!.props.onClick()
-  await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(f.calls[1], { answers: [{ id: PRESSURE_CONFIRM_ID, selected: ['不用了'] }] })
+  const { calls } = renderCard(f.pending)
+  const props = calls[0]!.props
+  assert.equal(props.canAnswer(), true)
   f.setSnapshot({ channel: 'none', closed: false })
-  tree = render(f.pending)
-  assert.ok(buttons(tree).every(button => button.props.disabled))
-  buttons(tree)[1]!.props.onClick()
-  f.setSnapshot({ channel: 'waterfall', closed: false })
-  assert.ok(buttons(render(f.pending)).every(button => !button.props.disabled))
+  assert.equal(props.canAnswer(), false)
+  f.setSnapshot({ channel: 'rpc', closed: false })
+  assert.equal(props.canAnswer(), true)
   f.setSnapshot({ channel: 'waterfall', closed: true })
-  buttons(render(f.pending))[1]!.props.onClick()
-  assert.equal(f.calls.length, 2)
-  reset()
+  assert.equal(props.canAnswer(), false)
+  f.setSnapshot({ channel: 'waterfall', closed: false })
+  await props.onAllow()
+  await props.onReject()
+  assert.deepEqual(f.calls, [
+    { answers: [{ id: PRESSURE_CONFIRM_ID, selected: ['确定'] }] },
+    { answers: [{ id: PRESSURE_CONFIRM_ID, selected: ['不用了'] }] },
+  ])
 })
 
-test('a rejected submission after unmount does not update a removed card', async () => {
-  reset()
+test('a rejected answer reaches the official card so it can re-enable', async () => {
   const f = fixture()
-  let reject!: (error: Error) => void
-  f.setAction(() => new Promise((_, fail) => { reject = fail }))
-  buttons(render(f.pending))[1]!.props.onClick()
-  cleanup?.()
-  const before = [hooks[1], hooks[2]]
-  reject(new Error('request withdrawn'))
-  await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual([hooks[1], hooks[2]], before)
-  reset()
+  f.setAction(() => Promise.reject(new Error('disconnected')))
+  const { calls } = renderCard(f.pending)
+  await assert.rejects(calls[0]!.props.onAllow(), /disconnected/)
+  assert.equal(f.calls.length, 1)
 })
 
-test('Cordis registers a disposable, early composer contribution only with session UI', () => {
+test('Cordis registers the official-card handoff only with session UI', () => {
   let registered: any
   let disposed = false
   const slots = {
@@ -138,11 +149,34 @@ test('Cordis registers a disposable, early composer contribution only with sessi
     inject(name: string, callback: () => () => void) { assert.equal(name, 'conversation.composer'); release = callback(); return release },
   }
   let release: (() => void) | undefined
-  const ctx = { get: () => true, slots, inject(names: string[], callback: (ctx: any) => void) { assert.deepEqual(names, ['slots', 'uiSession']); callback(ctx) } }
+  const ctx = {
+    get: (name: string) => name === 'uiSession' ? {} : undefined,
+    locale: { resolveText: (text: LocalizedText) => text.zh ?? text.en },
+    slots,
+    inject(names: string[], callback: (ctx: any) => void) { assert.deepEqual(names, ['slots', 'uiSession', 'locale']); callback(ctx) },
+  }
   mountPressureApproval(ctx)
   assert.equal(registered.options.priority, -1)
   assert.equal(registered.options.select, selectPressureApproval)
   assert.equal(registered.component, PressureApproval)
+  const face = registered.options.inject()
+  assert.equal(face.resolveText({ en: 'Confirm', zh: '确定' }), '确定')
   release?.()
   assert.ok(disposed)
+})
+
+test('no registration happens without the session UI service', () => {
+  let registered: any
+  const slots = {
+    register(options: any) { registered = options },
+    inject(_name: string, callback: () => () => void) { callback() },
+  }
+  const ctx = {
+    get: () => undefined,
+    locale: { resolveText: (text: LocalizedText) => text.zh ?? text.en },
+    slots,
+    inject(_names: string[], callback: (ctx: any) => void) { callback(ctx) },
+  }
+  mountPressureApproval(ctx)
+  assert.equal(registered, undefined)
 })

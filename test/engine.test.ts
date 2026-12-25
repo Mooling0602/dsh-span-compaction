@@ -95,6 +95,17 @@ test('the schema preserves zero, defaults an omitted budget, and rejects invalid
   }
 })
 
+test('the debug switch defaults off and stays live in the schema projection', () => {
+  const parseConfig = Engine.Config as unknown as (input: { debugEnabled?: boolean }) => {
+    debugEnabled: { get(): boolean }
+  }
+  assert.equal(parseConfig({}).debugEnabled.get(), false)
+  assert.equal(parseConfig({ debugEnabled: true }).debugEnabled.get(), true)
+  const projected = new z(JSON.parse(JSON.stringify(volatileForm(Engine.Config as never)!.toJSON())))
+  assert.equal(projected({}).debugEnabled, false)
+  assert.equal(projected({ debugEnabled: true }).debugEnabled, true)
+})
+
 test('stock configuration fields survive schema normalization at both scopes', () => {
   const parseConfig = Engine.Config as unknown as (input: object) => Record<string, any>
   const policy = {

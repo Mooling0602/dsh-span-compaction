@@ -45,6 +45,7 @@ test('the page declares one control per setting, flat and in order', () => {
     'nudgeEverySteps',
     'approveCompact',
     'exemptTargets',
+    'debugEnabled',
     'nudgeWindowRules',
   ])
   assert.equal(new Set(NAMES).size, NAMES.length)
@@ -64,6 +65,14 @@ test('enforcement copy states the default is off in both languages', () => {
   assert.match(zh.enforceHint, /^默认关闭。/)
   assert.match(en.enforceHint, /compaction result.*next step/)
   assert.match(zh.enforceHint, /压缩结束.*下一步解除/)
+})
+
+test('the debug switch copy names the preview command and no-op behavior', () => {
+  assert.equal(zh.debug, '打开调试功能')
+  assert.match(en.debugHint, /^Default off\./)
+  assert.match(zh.debugHint, /^默认关闭。/)
+  assert.match(en.debugHint, /span-compaction-debug.*no state changes/)
+  assert.match(zh.debugHint, /span-compaction-debug.*不改变任何状态/)
 })
 
 test('both dictionaries carry exactly the same keys', () => {

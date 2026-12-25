@@ -84,6 +84,8 @@ var en = {
   approvalHint: "Default on. Interactive policies request approval for compact; Full access does not prompt. When off, the plugin skips downstream pre-execute policies for compact. Auto review can still run if it comes first, including after a reload. Built-in guards still apply.",
   targets: "Exempt the candidate list",
   targetsHint: "Default on. The plugin skips downstream pre-execute policies for compact_targets. Auto review can still run if it comes first.",
+  debug: "Enable debugging",
+  debugHint: "Default off. Exposes /span-compaction-debug, which previews the pressure confirmation dialog. Reject and confirm both only close the dialog: no reminder is sent, nothing is compacted, and no state changes. The command returns an error while the session is running; turning this off removes it.",
   overridden: "Overridden",
   reset: "Reset to inherited value",
   invalid: "Enter a number, or leave blank to use the default.",
@@ -135,6 +137,8 @@ var zh = {
   approvalHint: "默认开启。交互式策略下 compact 会请求确认；“完全权限”档无需确认。关闭后，插件会为 compact 跳过其后的预执行策略。Auto 审查若先执行（包括重载后），仍可能触发。内置 guard 不受此设置影响。",
   targets: "候选列表免审查",
   targetsHint: "默认开启。插件会为 compact_targets 跳过其后的预执行策略；Auto 审查若先执行，仍可能触发。",
+  debug: "打开调试功能",
+  debugHint: "默认关闭。开启后提供 /span-compaction-debug 命令，只预览压力确认弹窗；点击拒绝或确认都只关闭弹窗，不发送提醒、不压缩，也不改变任何状态。会话运行中执行会返回错误；关闭后移除该命令。",
   overridden: "已覆盖",
   reset: "恢复继承值",
   invalid: "请输入数字；留空表示使用默认值。",
@@ -175,7 +179,8 @@ var FIELDS = [
   { field: "nudgeMinTokens", kind: "number", label: "minTokens", hint: "minTokensHint" },
   { field: "nudgeEverySteps", kind: "number", label: "everySteps", hint: "everyStepsHint" },
   { field: "approveCompact", kind: "switch", label: "approval", hint: "approvalHint" },
-  { field: "exemptTargets", kind: "switch", label: "targets", hint: "targetsHint" }
+  { field: "exemptTargets", kind: "switch", label: "targets", hint: "targetsHint" },
+  { field: "debugEnabled", kind: "switch", label: "debug", hint: "debugHint" }
 ];
 var RULE_FIELD = "nudgeWindowRules";
 var RULE_COLUMNS = ["maxWindowTokens", "ratio", "strongRatio", "minTokens"];
@@ -457,69 +462,47 @@ function ValueField(props) {
 }
 
 // src/client/pressure-approval.tsx
-var import_react = require("react");
-var import_jsx_runtime2 = require("react/jsx-runtime");
 var PRESSURE_CONFIRM_ID = "span-compaction-pressure-confirm";
 function selectPressureApproval(owner) {
   const pending = owner.pendingInteraction;
   if (!pending || pending.kind !== "question" || !Array.isArray(pending.questions) || pending.questions.length !== 1 || pending.review !== void 0) return null;
   const item = pending.questions[0];
   const intent = item?.intent;
-  if (!item || item.id !== PRESSURE_CONFIRM_ID || intent?.kind !== "approval" || item.multiSelect === true || intent.approve !== "确定" || intent.reject !== "不用了" || intent.always !== void 0 || intent.remember !== void 0 || item.options?.length !== 2 || !item.options.some((option) => option.label === intent.approve) || !item.options.some((option) => option.label === intent.reject) || typeof pending.answer !== "function" || typeof pending.subscribe !== "function" || typeof pending.getSnapshot !== "function") return null;
-  return { pending, item };
+  if (!item || item.id !== PRESSURE_CONFIRM_ID || intent?.kind !== "approval" || item.multiSelect === true || intent.always !== void 0 || intent.remember !== void 0 || typeof pending.answer !== "function" || typeof pending.getSnapshot !== "function") return null;
+  const { approve, reject } = intent;
+  const options = item.options ?? [];
+  if (approve !== "确定" || reject !== "不用了" || options?.length !== 2 || !options.some((option) => option.label === approve) || !options.some((option) => option.label === reject)) return null;
+  return { pending, item, approve, reject };
 }
-function PressureApproval({ matched }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(PressureApprovalCard, { matched }, matched.pending.key);
-}
-function PressureApprovalCard({ matched: { pending, item } }) {
-  const snapshot = (0, import_react.useSyncExternalStore)(pending.subscribe, pending.getSnapshot, pending.getSnapshot);
-  const [busy, setBusy] = (0, import_react.useState)(false);
-  const [failed, setFailed] = (0, import_react.useState)(false);
-  const inFlight = (0, import_react.useRef)(false);
-  const mounted = (0, import_react.useRef)(false);
-  (0, import_react.useEffect)(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-  const submit = async (label) => {
-    const current = pending.getSnapshot();
-    if (inFlight.current || current.closed || current.channel === "none") return;
-    inFlight.current = true;
-    setBusy(true);
-    setFailed(false);
-    try {
-      await pending.answer({ answers: [{ id: item.id, selected: [label] }] });
-    } catch {
-      if (mounted.current) setFailed(true);
-    } finally {
-      inFlight.current = false;
-      if (mounted.current) setBusy(false);
-    }
-  };
-  const disabled = busy || snapshot.closed || snapshot.channel === "none";
-  return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("section", { "aria-label": item.question, style: { padding: "16px", border: "1px solid var(--dsh-border, #888)", borderRadius: "12px", background: "var(--dsh-bg, inherit)" }, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: item.question }),
-    failed && !snapshot.closed && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { role: "alert", children: "提交失败，请重试。" }),
-    /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { style: { display: "flex", gap: "8px" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", disabled, onClick: () => {
-        void submit("不用了");
-      }, children: "不用了" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", disabled, onClick: () => {
-        void submit("确定");
-      }, children: "确定" })
-    ] })
-  ] });
+function PressureApproval({ matched: { pending, item, approve, reject }, renderFactorySlot, resolveText }) {
+  const display = item.intent?.display;
+  const localize = resolveText ?? ((text) => text.en);
+  const title = display?.question === void 0 ? item.question : localize(display.question);
+  const description = display?.detail === void 0 ? item.detail : localize(display.detail);
+  const allowLabel = display?.approve === void 0 ? approve : localize(display.approve);
+  const answer = (label) => pending.answer({ answers: [{ id: item.id, selected: [label] }] });
+  return renderFactorySlot("conversation.approval.card", {
+    requestKey: pending.key,
+    title,
+    ...description === void 0 ? {} : { description },
+    allowLabel,
+    canAnswer: () => {
+      const snapshot = pending.getSnapshot();
+      return snapshot.channel !== "none" && !snapshot.closed;
+    },
+    onAllow: () => answer(approve),
+    onReject: () => answer(reject)
+  });
 }
 function mountPressureApproval(ctx) {
-  ctx.inject(["slots", "uiSession"], (scope) => {
+  ctx.inject(["slots", "uiSession", "locale"], (scope) => {
     if (!scope.get("uiSession")) return;
     const slots = scope.slots;
     slots.inject("conversation.composer", () => slots.register({
       name: "conversation.composer",
       priority: -1,
-      select: selectPressureApproval
+      select: selectPressureApproval,
+      inject: () => ({ resolveText: (text) => scope.locale.resolveText(text) })
     }, PressureApproval));
   });
 }

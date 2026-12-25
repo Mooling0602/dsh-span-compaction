@@ -176,6 +176,9 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
     exemptTargets: z.boolean().default(true)
       .description('Let `compact_targets` bypass downstream pre-execute policy, including Auto review. It only lists candidates.')
       .i18n({ zh: 'compact_targets 跳过下游预执行策略（含自动审查）：它只列出候选范围。' }).volatile(),
+    debugEnabled: z.boolean().default(false)
+      .description('Enable debugging: exposes /span-compaction-debug, which previews the pressure confirmation dialog without side effects; only available while the session is idle.')
+      .i18n({ zh: '打开调试功能：提供 /span-compaction-debug 命令，仅预览压力确认弹窗且不产生实际影响；仅在会话空闲时可用。' }).volatile(),
   // The live threshold is a volatile reference, which the stock static type
   // cannot express: `BasicCompactionEngine.Config` declares a plain number. The
   // runtime schema is what the loader and the settings page read.
@@ -209,6 +212,7 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
       nudgeEverySteps: _nudgeEverySteps,
       approveCompact: _approveCompact,
       exemptTargets: _exemptTargets,
+      debugEnabled: _debugEnabled,
       ...stock
     } = config
     // The flat schema above owns keys from both host generations. The Loader

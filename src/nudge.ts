@@ -29,6 +29,7 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import z from '@deepseek-ai/schemastery'
 import { APPROVAL_TOOL } from './approval.ts'
+import { PRESSURE_CONFIRM_APPROVE, PRESSURE_CONFIRM_ID, pressureConfirmationQuestion } from './pressure-question.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -581,17 +582,15 @@ export function registerNudge(ctx: Context, raw: NudgeConfig | (() => NudgeConfi
       const abort = () => controller.abort()
       payload.signal.addEventListener('abort', abort, { once: true })
       if (payload.signal.aborted) controller.abort()
-      const question = '上下文压力过高，且当前智能体忽略了强提醒，是否需要发送一条用户消息进行主动提醒？'
       const text = 'Context window pressure is too high, please compact current context now.'
       try {
         type Questions = { ask(request: { agent: Agent; signal: AbortSignal; questions: Array<{ id: string; question: string; detail: string; options: Array<{ label: string }>; intent: { kind: 'approval'; approve: string; reject: string; display: { question: { en: string; zh: string }; detail: { en: string; zh: string }; approve: { en: string; zh: string } } } }> }): Promise<{ answers: Array<{ id: string; selected: string[]; custom?: string }> }> }
         const service = (ctx as unknown as { get(name: string): Questions | undefined }).get('userQuestions')
         if (service !== undefined && typeof service.ask === 'function') {
-          const detail = '由插件发送主动提醒。'
-          const answer = await service.ask({ agent, signal: controller.signal, questions: [{ id: 'span-compaction-pressure-confirm', question, detail, options: [{ label: '不用了' }, { label: '确定' }], intent: { kind: 'approval', approve: '确定', reject: '不用了', display: { question: { en: 'Context pressure is high and the agent ignored strong reminders. Send a user message as a proactive reminder?', zh: question }, detail: { en: 'The plugin will send a proactive reminder.', zh: detail }, approve: { en: 'Confirm', zh: '确定' } } } }] })
+          const answer = await service.ask({ agent, signal: controller.signal, questions: [pressureConfirmationQuestion()] })
           const item = answer?.answers?.[0]
-          if (answer?.answers?.length === 1 && item?.id === 'span-compaction-pressure-confirm'
-            && item.selected?.length === 1 && item.selected[0] === '确定' && item.custom === undefined
+          if (answer?.answers?.length === 1 && item?.id === PRESSURE_CONFIRM_ID
+            && item.selected?.length === 1 && item.selected[0] === PRESSURE_CONFIRM_APPROVE && item.custom === undefined
             && !controller.signal.aborted && !payload.signal.aborted && stillEnabled()
             && escalations.get(agent) === escalation && !escalation.compacted
             && agent.session === escalation.session && lastTurns.get(agent) === payload.turn

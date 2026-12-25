@@ -31,6 +31,7 @@ export type LocaleKey =
   | 'everySteps' | 'everyStepsHint'
   | 'windowRules' | 'windowRulesHint' | 'windowRulesInvalid' | 'windowMax' | 'windowRatio' | 'windowStrong' | 'windowMin' | 'rule' | 'addRule' | 'removeRule' | 'noRules'
   | 'approval' | 'approvalHint' | 'targets' | 'targetsHint'
+  | 'debug' | 'debugHint'
   | 'overridden' | 'reset' | 'invalid'
   | 'unavailable' | 'readOnly' | 'saveFailed' | 'save' | 'saving'
 
@@ -71,6 +72,8 @@ export const en: Record<LocaleKey, string> = {
   approvalHint: 'Default on. Interactive policies request approval for compact; Full access does not prompt. When off, the plugin skips downstream pre-execute policies for compact. Auto review can still run if it comes first, including after a reload. Built-in guards still apply.',
   targets: 'Exempt the candidate list',
   targetsHint: 'Default on. The plugin skips downstream pre-execute policies for compact_targets. Auto review can still run if it comes first.',
+  debug: 'Enable debugging',
+  debugHint: 'Default off. Exposes /span-compaction-debug, which previews the pressure confirmation dialog. Reject and confirm both only close the dialog: no reminder is sent, nothing is compacted, and no state changes. The command returns an error while the session is running; turning this off removes it.',
   overridden: 'Overridden',
   reset: 'Reset to inherited value',
   invalid: 'Enter a number, or leave blank to use the default.',
@@ -118,6 +121,8 @@ export const zh: Record<LocaleKey, string> = {
   approvalHint: '默认开启。交互式策略下 compact 会请求确认；“完全权限”档无需确认。关闭后，插件会为 compact 跳过其后的预执行策略。Auto 审查若先执行（包括重载后），仍可能触发。内置 guard 不受此设置影响。',
   targets: '候选列表免审查',
   targetsHint: '默认开启。插件会为 compact_targets 跳过其后的预执行策略；Auto 审查若先执行，仍可能触发。',
+  debug: '打开调试功能',
+  debugHint: '默认关闭。开启后提供 /span-compaction-debug 命令，只预览压力确认弹窗；点击拒绝或确认都只关闭弹窗，不发送提醒、不压缩，也不改变任何状态。会话运行中执行会返回错误；关闭后移除该命令。',
   overridden: '已覆盖',
   reset: '恢复继承值',
   invalid: '请输入数字；留空表示使用默认值。',

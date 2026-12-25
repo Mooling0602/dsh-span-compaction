@@ -27,6 +27,7 @@ export const FIELDS = [
     { field: 'nudgeEverySteps', kind: 'number', label: 'everySteps', hint: 'everyStepsHint' },
     { field: 'approveCompact', kind: 'switch', label: 'approval', hint: 'approvalHint' },
     { field: 'exemptTargets', kind: 'switch', label: 'targets', hint: 'targetsHint' },
+    { field: 'debugEnabled', kind: 'switch', label: 'debug', hint: 'debugHint' },
 ];
 export const RULE_FIELD = 'nudgeWindowRules';
 export const RULE_COLUMNS = ['maxWindowTokens', 'ratio', 'strongRatio', 'minTokens'];

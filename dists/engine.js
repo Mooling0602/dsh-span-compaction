@@ -154,6 +154,9 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
         exemptTargets: z.boolean().default(true)
             .description('Let `compact_targets` bypass downstream pre-execute policy, including Auto review. It only lists candidates.')
             .i18n({ zh: 'compact_targets 跳过下游预执行策略（含自动审查）：它只列出候选范围。' }).volatile(),
+        debugEnabled: z.boolean().default(false)
+            .description('Enable debugging: exposes /span-compaction-debug, which previews the pressure confirmation dialog without side effects; only available while the session is idle.')
+            .i18n({ zh: '打开调试功能：提供 /span-compaction-debug 命令，仅预览压力确认弹窗且不产生实际影响；仅在会话空闲时可用。' }).volatile(),
         // The live threshold is a volatile reference, which the stock static type
         // cannot express: `BasicCompactionEngine.Config` declares a plain number. The
         // runtime schema is what the loader and the settings page read.
@@ -166,7 +169,7 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
     constructor(ctx, config = {}) {
         // These keys belong to this plugin, not to the stock engine, and the stock
         // resolver rejects keys it does not know.
-        const { spanBudgetTokens = DEFAULT_SPAN_BUDGET_TOKENS, thresholdRatio: thresholdRatioLive, takeoverPresets: _takeoverPresets, toolsEnabled: _toolsEnabled, currentTurnCandidates: _currentTurnCandidates, currentTurnRetainSteps: _currentTurnRetainSteps, nudgeEnabled: _nudgeEnabled, nudgeEnforce: _nudgeEnforce, nudgeRatio: _nudgeRatio, nudgeStrongRatio: _nudgeStrongRatio, nudgeStrongRepeats: _nudgeStrongRepeats, nudgeMinTokens: _nudgeMinTokens, nudgeWindowRules: _nudgeWindowRules, nudgeEverySteps: _nudgeEverySteps, approveCompact: _approveCompact, exemptTargets: _exemptTargets, ...stock } = config;
+        const { spanBudgetTokens = DEFAULT_SPAN_BUDGET_TOKENS, thresholdRatio: thresholdRatioLive, takeoverPresets: _takeoverPresets, toolsEnabled: _toolsEnabled, currentTurnCandidates: _currentTurnCandidates, currentTurnRetainSteps: _currentTurnRetainSteps, nudgeEnabled: _nudgeEnabled, nudgeEnforce: _nudgeEnforce, nudgeRatio: _nudgeRatio, nudgeStrongRatio: _nudgeStrongRatio, nudgeStrongRepeats: _nudgeStrongRepeats, nudgeMinTokens: _nudgeMinTokens, nudgeWindowRules: _nudgeWindowRules, nudgeEverySteps: _nudgeEverySteps, approveCompact: _approveCompact, exemptTargets: _exemptTargets, debugEnabled: _debugEnabled, ...stock } = config;
         // The flat schema above owns keys from both host generations. The Loader
         // may materialize every schema key as an own property with value
         // `undefined`; remove those placeholders for keys the mounted stock engine

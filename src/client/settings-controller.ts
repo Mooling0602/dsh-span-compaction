@@ -33,6 +33,7 @@ export interface SpanSettings {
   nudgeStrongRepeats?: number
   nudgeMinTokens?: number
   nudgeEverySteps?: number
+  debugEnabled?: boolean
 }
 
 /** One control's staged state, keyed by its field name. */
