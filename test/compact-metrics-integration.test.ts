@@ -34,7 +34,6 @@ function fixture(failAt?: 'before' | 'after') {
     modelPolicies: [],
   }
   ;(engine as any).ctx = { tokenMeter: meter, logger: { info: () => {} }, waterfall: () => false }
-  ;(engine as any).modelSummaries = new WeakMap()
   let measurements = 0
   const registered = new Map<string, any>()
   const ctx = {
@@ -94,3 +93,63 @@ for (const failure of ['before', 'after'] as const) {
     } finally { f.dispose() }
   })
 }
+
+test('concurrent compactRangeWithSummary calls are isolated per call and survive Cordis proxy re-wrapping', async () => {
+  const sessionA = createTestSession('isolation-a')
+  const sessionB = createTestSession('isolation-b')
+  for (const session of [sessionA, sessionB]) {
+    session.append([['turn/start', { turn: 1 }]])
+    session.append([['user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'history '.repeat(400) }] }), { surfaceOp: 'append' }]])
+    session.append([['user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'more '.repeat(400) }] }), { surfaceOp: 'append' }]])
+  }
+  const meter = new TokenMeter(new Context())
+  const engine = Object.create(Engine.prototype) as Engine
+  ;(engine as any).pressureFailures = new WeakMap()
+  ;(engine as any).config = {
+    thresholdRatio: 0.8, headroomTokens: 65_536, retainTail: false, retainRatio: 0.16,
+    quoteRatio: 0.16, quoteTokens: 32_768, quoteBeforeSummary: false, includeFailedToolCalls: false,
+    maxSummaryOmissions: 3, summaryToolResultLimits: { thresholdChars: 2048, headChars: 1536, tailChars: 448 }, modelPolicies: [],
+  }
+  let stockSummarizeCalls = 0
+  ;(engine as any).summarize = async () => {
+    stockSummarizeCalls++
+    return { summary: [{ type: 'text', text: 'stock-llm-summary' }], provider: 'stock', model: 'stock' }
+  }
+  ;(engine as any).ctx = {
+    tokenMeter: {
+      measure: (s: Session) => meter.measure(s),
+      estimateMessage: (msg: unknown) => (meter as any).estimateMessage(msg),
+    },
+    logger: { info: () => {} },
+    waterfall: () => false,
+  }
+  // Simulate Cordis re-wrapping the service receiver on every method lookup.
+  const proxied = new Proxy(engine, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver)
+      return typeof value === 'function' ? (...args: unknown[]) => value.apply(new Proxy(target, {}), args) : value
+    },
+  })
+  const agentA = { session: sessionA } as never
+  const agentB = { session: sessionB } as never
+  const [startA, endA] = [sessionA.surface.nodes[0]!, sessionA.surface.nodes[1]!]
+  const [startB, endB] = [sessionB.surface.nodes[0]!, sessionB.surface.nodes[1]!]
+
+  // Call A appends compaction/start and suspends awaiting summarize().
+  const first = proxied.compactRangeWithSummary(startA, endA, agentA, 'Summary for call A.')
+  // A second overlapping call on the same agent fails with busy before A
+  // commits and must not overwrite or clear A's static summary.
+  const colliding = proxied.compactRangeWithSummary(startA, endA, agentA, 'Summary for colliding call B.')
+  // Another agent running concurrently keeps its own independent summary.
+  const other = proxied.compactRangeWithSummary(startB, endB, agentB, 'Summary for session B.')
+
+  await assert.rejects(colliding, /busy|in progress|active|already/i)
+  const [committedA, committedB] = await Promise.all([first, other])
+
+  assert.equal(stockSummarizeCalls, 0, 'model-authored compaction must never fall back to stock summarize')
+  const summaryEventA = sessionA.snapshotEvents().find(e => e.type === 'compaction/summary')
+  const summaryEventB = sessionB.snapshotEvents().find(e => e.type === 'compaction/summary')
+  assert.equal((summaryEventA as any)?.data.summary[0].text, 'Summary for call A.')
+  assert.equal((summaryEventB as any)?.data.summary[0].text, 'Summary for session B.')
+  assert.ok(committedA.shadowedSeqs.length === 2 && committedB.shadowedSeqs.length === 2)
+})

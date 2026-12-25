@@ -161,37 +161,47 @@ if (Engine !== null) {
   function engineStub() {
     const engine = Object.create(Engine.prototype)
     engine.ctx = { logger: { info: () => {} } }
-    engine.modelSummaries = new WeakMap()
     return engine
   }
 
-  await atest('summarize consumes a queued model summary without an LLM call', async () => {
+  await atest('compactRangeWithSummary binds a per-call summarize closure without shared state', async () => {
+    const { BasicCompactionEngine } = await import('@deepseek-ai/dsh-compaction-basic')
     const engine = engineStub()
     const agent = { session: { id: 's1' } }
-    engine.modelSummaries.set(agent, 'crystallized summary')
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const result = await (engine as any).summarize({ messages: [] }, agent, undefined)
-    assert.equal(result.summary[0].text, 'crystallized summary')
+    const original = BasicCompactionEngine.prototype.compactRegion
+    let captured: unknown
+    BasicCompactionEngine.prototype.compactRegion = async function (this: any, _start, _end, owner) {
+      assert.notEqual(this, engine)
+      assert.equal(Object.getPrototypeOf(this), engine)
+      assert.equal(Object.prototype.propertyIsEnumerable.call(this, 'summarize'), false)
+      captured = await this.summarize({ messages: [] }, owner, undefined)
+      return {} as never
+    }
+    try {
+      await engine.compactRangeWithSummary(1, 2, agent, 'crystallized summary')
+    } finally {
+      BasicCompactionEngine.prototype.compactRegion = original
+    }
+    const result = captured as { summary: Array<{ text: string }>; provider: string; model: string; llmStreamCall?: unknown }
+    assert.equal(result.summary[0]?.text, 'crystallized summary')
     assert.equal(result.provider, 'model')
+    assert.equal(result.model, 'model-authored')
     assert.equal(result.llmStreamCall, undefined)
-    // one-shot: consumed and cleared
-    assert.equal(engine.modelSummaries.has(agent), false)
+    assert.equal('modelSummaries' in engine, false)
   })
 
-  await atest('summarize falls back to the stock path when nothing is queued', async () => {
+  await atest('stock summarize path stays untouched without any queued model summary', async () => {
     const engine = engineStub()
     const agent = { session: { id: 's2' } }
     let threw = false
-    engine.modelSummaries.delete(agent)
     try {
       await (engine as any).summarize({ messages: [] }, agent, undefined)
     } catch {
-      // A bare stub has no real parent dependencies; the fallback is expected to
-      // throw here. What matters is that no phantom summary was returned.
+      // A bare stub has no real parent dependencies; the stock fallback is
+      // expected to throw here rather than returning any phantom summary.
       threw = true
     }
     assert.equal(threw, true)
-    assert.equal(engine.modelSummaries.has(agent), false)
   })
 }
 
