@@ -89,7 +89,7 @@ const FIELDS: SpanFieldStates = {
   nudgeEnforce: { text: 'off', overridden: false, invalid: false },
   nudgeRatio: { text: '0.7', overridden: false, invalid: false },
   nudgeStrongRatio: { text: '0.25', overridden: false, invalid: false },
-  nudgeStrongRepeats: { text: '2', overridden: false, invalid: false },
+  nudgeStrongRepeats: { text: '3', overridden: false, invalid: false },
   nudgeInlineTargets: { text: 'off', overridden: false, invalid: false },
   nudgeMinTokens: { text: '50000', overridden: false, invalid: false },
   nudgeEverySteps: { text: '8', overridden: false, invalid: false },

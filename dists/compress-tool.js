@@ -141,30 +141,57 @@ function previewNode(session, seq) {
     return `⟨${message.role} message⟩`;
 }
 /**
+ * `user/message` source kinds that represent genuine conversational or task
+ * input worth considering as compaction candidates and safe to quote as
+ * reference previews. Runtime/system injections (`skill-catalog`, `ptc-mode`,
+ * `runtime-context`, `time-context`, `subagent-settled`, `compact-checkpoint`,
+ * `dsh-span-compaction`, etc.) are intentionally excluded.
+ */
+export const ACTIONABLE_USER_SOURCE_KINDS = new Set([
+    'user',
+    'agent-message',
+    'team-message',
+    'user-question-reply',
+    'schedule',
+    'goal',
+]);
+/**
+ * Whether a single surface node represents actionable conversational history
+ * (ordinary user/agent/team/question-reply/schedule/goal messages, assistant
+ * replies, or tool results) rather than an already-compressed checkpoint,
+ * plugin reminder, or runtime/system injection.
+ *
+ * Shared by reminder pre-checking and inline snapshot preview allowlisting so
+ * both paths apply the exact same source rules.
+ */
+export function isActionableCandidateNode(session, seq) {
+    const event = session.eventAt(seq);
+    if (event === undefined)
+        return false;
+    if (event.type === 'assistant/message' || event.type === 'tool/result')
+        return true;
+    if (event.type === 'user/message') {
+        const kind = event.data.source?.kind;
+        return kind === undefined || ACTIONABLE_USER_SOURCE_KINDS.has(kind);
+    }
+    return false;
+}
+/**
  * Read a bounded preview for an inline reminder candidate.
  *
- * Ordinary user text, incoming subagent task messages (`agent-message`),
- * assistant text and tool results are already visible to the model, so they
- * may be quoted as reference data. Plugin reminders, checkpoints, runtime
- * context and other source kinds are excluded rather than guessed from their
- * text. Truncation counts Unicode code points via {@link previewNode}.
+ * Reuses {@link isActionableCandidateNode} so only actionable conversational
+ * history already visible to the model may be quoted as reference data.
+ * Plugin reminders, checkpoints, runtime context and other source kinds are
+ * excluded rather than guessed from their text. Truncation counts Unicode code
+ * points via {@link previewNode}.
  *
  * @param session - session owning the candidate node.
  * @param seq - surface seq to preview (range start, range end, or single node).
  * @returns a bounded preview, or undefined when the node is not quotable.
  */
 export function previewInlineTarget(session, seq) {
-    const event = session.eventAt(seq);
-    if (event === undefined)
+    if (!isActionableCandidateNode(session, seq))
         return undefined;
-    if (event.type === 'user/message') {
-        const kind = event.data.source?.kind;
-        if (kind !== 'user' && kind !== 'agent-message')
-            return undefined;
-    }
-    else if (event.type !== 'assistant/message' && event.type !== 'tool/result') {
-        return undefined;
-    }
     const preview = previewNode(session, seq);
     return preview.length > 0 ? preview : undefined;
 }

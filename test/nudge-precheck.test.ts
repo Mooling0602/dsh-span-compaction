@@ -10,10 +10,11 @@ import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import {
   DEFAULT_NUDGE_MIN_CANDIDATE_TOKENS,
   evaluateActionableCandidates,
+  inlineTargetPayload,
   isActionableCandidateNode,
   registerNudge,
 } from '../src/nudge.ts'
-import type { CandidateOptions, TargetsValue } from '../src/compress-tool.ts'
+import { previewInlineTarget, type CandidateOptions, type TargetsValue } from '../src/compress-tool.ts'
 
 type EventSpec = {
   seq: number
@@ -389,7 +390,7 @@ test('pre-check failure never interrupts a step', async () => {
 })
 
 test('inlineTargets injects snapshot on first strong reminder only, omits duplicate on second, then escalates to user', async () => {
-  const h = precheckHost({ inlineTargets: true, strongRatio: 0.25 })
+  const h = precheckHost({ inlineTargets: true, strongRatio: 0.25, strongRepeats: 2 })
   const { agent } = h.createAgent([
     { seq: 0, type: 'system/message', tokens: 40_000 },
     { seq: 1, type: 'user/message', tokens: 600, source: { kind: 'compact-checkpoint' }, text: 'Old checkpoint' },
@@ -400,12 +401,13 @@ test('inlineTargets injects snapshot on first strong reminder only, omits duplic
     { seq: 6, type: 'user/message', tokens: 60_000, source: { kind: 'user' }, text: 'Begin task 2' },
   ])
   try {
-    // Step 1 (1st strong reminder in default 2-repeat burst): includes inline candidate snapshot.
+    // Step 1 (1st strong reminder in 2-repeat burst): includes inline candidate snapshot
+    // and counts only actionable tokens (80,000 + 120,000 = 200,000, excluding checkpoint & skill-catalog).
     const first = await h.step(agent, 2, 1)
     assert.equal(first.messages.length, 1)
     assert.equal(first.messages[0].source.inlineTargets, true)
     const firstText = first.messages[0].content[0].text
-    assert.match(firstText, /Up to 206,019 tokens of completed earlier turns/)
+    assert.match(firstText, /Up to 200,000 tokens of completed earlier turns/)
     assert.match(firstText, /pre-checked by the plugin/)
     const match = firstText.match(/<span-compaction-candidates>([\s\S]*?)<\/span-compaction-candidates>/)
     assert.ok(match, 'first strong reminder must embed inline candidate JSON')
@@ -470,4 +472,104 @@ test('inlineTargets also covers turn-start reminders between ratio and strongRat
     assert.equal(intervalMsg.messages[0].source.inlineTargets, undefined)
     assert.doesNotMatch(intervalMsg.messages[0].content[0].text, /<span-compaction-candidates>/)
   } finally { h.dispose() }
+})
+
+test('evaluateActionableCandidates counts only actionable node tokens inside ranges when measuredNodes are provided', () => {
+  const s = makeSurfaceSession([
+    { seq: 1, type: 'user/message', tokens: 12_000, source: { kind: 'compact-checkpoint' }, text: 'Large checkpoint' },
+    { seq: 2, type: 'user/message', tokens: 50, source: { kind: 'user' }, text: 'tiny follow-up' },
+    { seq: 3, type: 'tool/result', tokens: 6_000, text: 'substantial tool result' },
+  ])
+  const measured = s.measure().nodes
+  const checkpointDominated = evaluateActionableCandidates(
+    s.session,
+    {
+      targets: [],
+      ranges: [{ start: 1 as unknown as SessionSeq, end: 2 as unknown as SessionSeq, tokens: 12_050, nodes: 2, preview: 'checkpoint' }],
+      currentTurnTargets: [],
+      currentTurnRanges: [],
+      totalTokens: 250_000,
+      compactableTokens: 12_050,
+      note: '',
+    },
+    DEFAULT_NUDGE_MIN_CANDIDATE_TOKENS,
+    measured,
+  )
+  assert.equal(checkpointDominated.actionable, false)
+  assert.equal(checkpointDominated.ranges.length, 0)
+  assert.equal(checkpointDominated.bestTokens, 0)
+
+  const mixedWithRealHistory = evaluateActionableCandidates(
+    s.session,
+    {
+      targets: [],
+      ranges: [{ start: 1 as unknown as SessionSeq, end: 3 as unknown as SessionSeq, tokens: 18_050, nodes: 3, preview: 'checkpoint' }],
+      currentTurnTargets: [],
+      currentTurnRanges: [],
+      totalTokens: 250_000,
+      compactableTokens: 18_050,
+      note: '',
+    },
+    DEFAULT_NUDGE_MIN_CANDIDATE_TOKENS,
+    measured,
+  )
+  assert.equal(mixedWithRealHistory.actionable, true)
+  assert.equal(mixedWithRealHistory.ranges.length, 1)
+  assert.equal(mixedWithRealHistory.bestTokens, 6_050)
+  assert.equal(mixedWithRealHistory.earlierTurnsOnly, true)
+})
+
+test('conversational DSH 0.4 user/message source kinds are allowed by both precheck and inline previews', () => {
+  const kinds = ['team-message', 'user-question-reply', 'schedule', 'goal'] as const
+  const s = makeSurfaceSession(
+    kinds.map((kind, index) => ({
+      seq: index + 1,
+      type: 'user/message',
+      tokens: 6_000,
+      source: { kind },
+      text: `Message from ${kind}`,
+    })),
+  )
+  const offers: TargetsValue = {
+    targets: kinds.map((_, index) => ({
+      start: (index + 1) as unknown as SessionSeq,
+      end: (index + 1) as unknown as SessionSeq,
+      tokens: 6_000,
+      nodes: 1,
+      preview: `preview ${index}`,
+    })),
+    ranges: [],
+    currentTurnTargets: [],
+    currentTurnRanges: [],
+    totalTokens: 250_000,
+    compactableTokens: 24_000,
+    note: '',
+  }
+  for (let i = 0; i < kinds.length; i += 1) {
+    const seq = (i + 1) as unknown as SessionSeq
+    assert.equal(isActionableCandidateNode(s.session, seq), true, `${kinds[i]} must be actionable`)
+    assert.equal(previewInlineTarget(s.session, seq), `Message from ${kinds[i]}`, `${kinds[i]} must be previewable`)
+  }
+  const summary = evaluateActionableCandidates(s.session, offers, DEFAULT_NUDGE_MIN_CANDIDATE_TOKENS, s.measure().nodes)
+  assert.equal(summary.actionable, true)
+  assert.equal(summary.targets.length, kinds.length)
+  assert.equal(summary.bestTokens, 24_000)
+
+  const payloadRaw = inlineTargetPayload(
+    {
+      ranges: summary.ranges,
+      targets: summary.targets,
+      currentTurnRanges: summary.currentTurnRanges,
+      currentTurnTargets: summary.currentTurnTargets,
+      totalTokens: offers.totalTokens,
+      compactableTokens: offers.compactableTokens,
+    },
+    5,
+    4096,
+    seq => previewInlineTarget(s.session, seq as unknown as SessionSeq),
+  )
+  assert.ok(payloadRaw)
+  const payload = JSON.parse(payloadRaw!)
+  assert.equal(payload.candidates.length, kinds.length)
+  assert.deepEqual(payload.candidates.map((c: any) => c.preview), kinds.map(kind => `Message from ${kind}`))
 })

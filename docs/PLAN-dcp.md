@@ -28,13 +28,13 @@
   - `compact_targets`：返回当前会话可压缩的 surface 区间列表（起点/终点 seq、近似 token、主题预览），不修改任何状态。
   - `compact`：参数 `start`、`end`（surface seq，来自 compact_targets）、`summary`（模型自撰的技术摘要文本）、可选 `topic`。执行时：
     1. 通过 `agentPresets.serviceFor(agent, 'compaction')` 取到 span 引擎；
-    2. 把一个「一次性摘要提供者」按 agent/session 绑定（WeakMap），值为模型给的摘要；
-    3. 调引擎的 `compactNow(agent, signal)` 或一个专门的 `compactRangeWithSummary(start, end, agent, signal)`；
-    4. 引擎的 `summarize()` 被 override：若存在一次性提供者则消费它并返回 `SummaryResult`（`llmStreamCall: false`，`rawOutput` 为摘要文本块），否则 `super.summarize()`（自动压缩路径不变，仍受 span 预算约束）。
+    2. 在 `compactRangeWithSummary(start, end, agent, summary, signal)` 内创建一个按调用隔离的局部 `scope`（`Object.create(this)`），挂载不可枚举的 `summarize` 闭包并返回模型给出的静态摘要（`provider: 'model'`, `model: 'model-authored'`）；
+    3. 以 `scope` 为 receiver 调用 `BasicCompactionEngine.prototype.compactRegion.call(scope, start, end, agent, signal)`；
+    4. 不使用按 agent 共享的 `WeakMap` 或 override `summarize()`，避免并行/重入调用串台或回退到外部 LLM 请求；
     5. `/compact` 与自动压缩完全不受影响。
   - `recall`（可选，二期）：读回某次压缩移除的原文——surface replace 后原文仍在事件日志里，可通过 seq 反查。
 - `src/nudge.ts`：在 `agent/pre-step` 里估算上下文压力（复用 tokenMeter + 模型的 contextWindow），越过阈值时通过 `deferContext()` 注入 `<span-compaction-reminder>` 提醒文本，引导模型调用 `compact`。含频率控制（每 N 次 step 一次、token 低于下限静默）。不做自动压缩。
-- `src/engine.ts`：增加 `summarize()` override 与一次性摘要提供者 WeakMap；`Config` 增加工具开关、nudge 阈值等键。
+- `src/engine.ts`：增加按调用隔离的 `compactRangeWithSummary()`；`Config` 增加工具开关、nudge 阈值等键。
 - `cordis.patch.yml`：把工具与 nudge 作为 preset 内的注入项挂载。注意 preset 深层行 patch 无法按 id 寻址，沿用 gate 的 `internal/config` 改写机制在加载期把工具条目插进各 preset 的 `inject` 列表；host-plane 只需一个全局工具注册（工具全局可见），nudge 用全局 `agent/pre-step` 监听即可，无需逐 preset 注入。
 - `package.json`：新增 peer `@deepseek-ai/dsh-tools`、`@deepseek-ai/dsh-agent`。
 

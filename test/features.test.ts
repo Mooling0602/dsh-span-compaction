@@ -51,14 +51,14 @@ const cfg = (over: Partial<Required<NudgeConfig>> = {}): Required<NudgeConfig> =
   strongRatio: 0.25,
   minTokens: 50_000,
   everySteps: 8,
-  strongRepeats: 2,
+  strongRepeats: 3,
   inlineTargets: false,
   windowRules: [],
   ...over,
 })
 
-test('strong repeat default is two and window rules preserve its configured value', () => {
-  assert.equal(DEFAULT_NUDGE_STRONG_REPEATS, 2)
+test('strong repeat default is three and window rules preserve its configured value', () => {
+  assert.equal(DEFAULT_NUDGE_STRONG_REPEATS, 3)
   const config = cfg({ strongRepeats: 10, windowRules: [{ maxWindowTokens: 1000, ratio: 0.2, strongRatio: 0.5, minTokens: 0 }] })
   assert.equal(nudgeConfigForWindow(config, 1000).strongRepeats, 10)
 })

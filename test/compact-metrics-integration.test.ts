@@ -153,3 +153,48 @@ test('concurrent compactRangeWithSummary calls are isolated per call and survive
   assert.equal((summaryEventB as any)?.data.summary[0].text, 'Summary for session B.')
   assert.ok(committedA.shadowedSeqs.length === 2 && committedB.shadowedSeqs.length === 2)
 })
+
+test('concurrent compactRangeWithSummary calls stay isolated through a real Cordis service proxy', async () => {
+  const ctx = new Context()
+  new TokenMeter(ctx)
+  ctx.provide('llm', {
+    resolveModelInfo: async () => ({ context: { contextWindow: 128_000 } }),
+    stream: () => { throw new Error('model-authored compaction must never call llm.stream') },
+  } as never)
+  ctx.provide('sessions', {} as never)
+  ctx.provide('sessionProjections', { register: () => () => {} } as never)
+  const fiber = ctx.plugin(Engine, { retainTail: false })
+  await new Promise(resolve => setImmediate(resolve))
+  try {
+    const compaction = ctx.get('compaction') as Engine | undefined
+    assert.ok(compaction, 'SpanCompactionEngine must register the compaction service on Cordis')
+
+    const sessionA = createTestSession('cordis-proxy-a')
+    const sessionB = createTestSession('cordis-proxy-b')
+    for (const session of [sessionA, sessionB]) {
+      session.append([['turn/start', { turn: 1 }]])
+      session.append([['user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'history '.repeat(400) }] }), { surfaceOp: 'append' }]])
+      session.append([['user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'more '.repeat(400) }] }), { surfaceOp: 'append' }]])
+    }
+    const agentA = { session: sessionA } as never
+    const agentB = { session: sessionB } as never
+    const [startA, endA] = [sessionA.surface.nodes[0]!, sessionA.surface.nodes[1]!]
+    const [startB, endB] = [sessionB.surface.nodes[0]!, sessionB.surface.nodes[1]!]
+
+    const first = compaction.compactRangeWithSummary(startA, endA, agentA, 'Cordis summary A.')
+    const colliding = compaction.compactRangeWithSummary(startA, endA, agentA, 'Cordis colliding summary B.')
+    const other = compaction.compactRangeWithSummary(startB, endB, agentB, 'Cordis summary B.')
+
+    await assert.rejects(colliding, /busy|in progress|active|already/i)
+    const [committedA, committedB] = await Promise.all([first, other])
+
+    const summaryEventA = sessionA.snapshotEvents().find(e => e.type === 'compaction/summary')
+    const summaryEventB = sessionB.snapshotEvents().find(e => e.type === 'compaction/summary')
+    assert.equal((summaryEventA as any)?.data.summary[0].text, 'Cordis summary A.')
+    assert.equal((summaryEventB as any)?.data.summary[0].text, 'Cordis summary B.')
+    assert.equal(committedA.shadowedSeqs.length, 2)
+    assert.equal(committedB.shadowedSeqs.length, 2)
+  } finally {
+    await fiber.dispose()
+  }
+})

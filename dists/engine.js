@@ -137,8 +137,8 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
             .description('Strong reminder threshold (0.01–1): at this share of the window, eligible steps carry consecutive reminders before cooldown; a declined compaction pauses them for that turn.')
             .i18n({ zh: '强提醒阈值（0.01–1）：达到窗口该比例后，符合条件的步骤连续提醒指定次数，再进入冷却；用户拒绝压缩则暂停当前轮次的强提醒。' }).volatile(),
         nudgeStrongRepeats: z.number().step(1).min(1).max(10).default(DEFAULT_NUDGE_STRONG_REPEATS)
-            .description('Consecutive strong reminders (integer 1–10, default 2), including the first reminder; after reminders on consecutive steps, the strong cadence enters cooldown.')
-            .i18n({ zh: '连续强提醒总次数（1–10 的整数，默认 2），首条计入总次数；连续步骤提醒达到次数后进入冷却。' }).volatile(),
+            .description('Consecutive strong reminders (integer 1–10, default 3), including the first reminder; after reminders on consecutive steps, the strong cadence enters cooldown. Setting 2 is recommended when nudgeInlineTargets is enabled.')
+            .i18n({ zh: '连续强提醒总次数（1–10 的整数，默认 3），首条计入总次数；连续步骤提醒达到次数后进入冷却。开启 nudgeInlineTargets 时建议设为 2。' }).volatile(),
         nudgeInlineTargets: z.boolean().default(false)
             .description('Include a bounded locally computed snapshot of up to 5 actionable candidates (with explicit turn scope and bounded start/end previews) on turn-start reminders and the first strong reminder of each burst. Structural boundaries are pre-checked by the plugin, not a guarantee of semantic safety; compact_targets remains available.')
             .i18n({ zh: '在新轮首步提醒与每轮连续强提醒的第 1 次中附带本地计算的至多 5 条可行动候选快照（含轮次归属与有界首尾预览）。结构边界已由插件初步校验，不代表语义安全；compact_targets 仍可使用。' }).volatile(),
