@@ -24,6 +24,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import z from '@deepseek-ai/schemastery';
 import { APPROVAL_TOOL } from "./approval.js";
 import { PRESSURE_CONFIRM_APPROVE, PRESSURE_CONFIRM_ID, pressureConfirmationQuestion } from "./pressure-question.js";
+import { buildTargets, MIN_RANGE_TOKENS } from "./compress-tool.js";
 /** Fraction of the model context window at which the nudge starts. */
 export const DEFAULT_NUDGE_RATIO = 0.2;
 /** Share of the window from which eligible steps use the strong cadence. */
@@ -34,6 +35,71 @@ export const DEFAULT_NUDGE_MIN_TOKENS = 100_000;
 export const DEFAULT_NUDGE_EVERY_STEPS = 10;
 /** Number of consecutive strong reminders, including the first. */
 export const DEFAULT_NUDGE_STRONG_REPEATS = 3;
+/** Minimum actionable candidate tokens required before injecting a reminder. */
+export const DEFAULT_NUDGE_MIN_CANDIDATE_TOKENS = MIN_RANGE_TOKENS;
+/**
+ * Whether a single surface node represents actionable conversational history
+ * (ordinary user/agent messages, assistant replies, or tool results) rather
+ * than an already-compressed checkpoint, plugin reminder, or runtime/system
+ * injection (such as `skill-catalog`, `ptc-mode`, `runtime-context`,
+ * `subagent-settled`, or `system/message`).
+ */
+export function isActionableCandidateNode(session, seq) {
+    const event = session.eventAt(seq);
+    if (event === undefined)
+        return false;
+    if (event.type === 'assistant/message' || event.type === 'tool/result')
+        return true;
+    if (event.type === 'user/message') {
+        const kind = event.data.source?.kind;
+        return kind === undefined || kind === 'user' || kind === 'agent-message';
+    }
+    return false;
+}
+function rangeHasActionableNode(session, span) {
+    if (span.nodes <= 1 && span.start === span.end)
+        return isActionableCandidateNode(session, span.start);
+    const surface = session.surface?.nodes;
+    if (!Array.isArray(surface))
+        return isActionableCandidateNode(session, span.start);
+    const startIndex = surface.indexOf(span.start);
+    const endIndex = surface.indexOf(span.end);
+    if (startIndex < 0 || endIndex < startIndex)
+        return isActionableCandidateNode(session, span.start);
+    for (let index = startIndex; index <= endIndex; index += 1) {
+        if (isActionableCandidateNode(session, surface[index]))
+            return true;
+    }
+    return false;
+}
+/**
+ * Determine whether local `buildTargets` output contains at least one
+ * worthwhile, actionable candidate span worth interrupting the model for.
+ *
+ * Bare checkpoints, plugin reminders and standalone system instructions do not
+ * satisfy the gate on their own. Either an aggregated range or actionable
+ * single-node targets meeting `minTokens` qualify.
+ */
+export function evaluateActionableCandidates(session, offers, minTokens = DEFAULT_NUDGE_MIN_CANDIDATE_TOKENS) {
+    const threshold = Math.max(1, minTokens);
+    const ranges = offers.ranges.filter(span => rangeHasActionableNode(session, span));
+    const currentTurnRanges = offers.currentTurnRanges.filter(span => rangeHasActionableNode(session, span));
+    const targets = offers.targets.filter(span => isActionableCandidateNode(session, span.start));
+    const currentTurnTargets = offers.currentTurnTargets.filter(span => isActionableCandidateNode(session, span.start));
+    const qualifyingRanges = [...ranges, ...currentTurnRanges].filter(span => span.tokens >= threshold);
+    const targetTotal = [...targets, ...currentTurnTargets].reduce((sum, span) => sum + span.tokens, 0);
+    const maxRange = qualifyingRanges.reduce((best, span) => Math.max(best, span.tokens), 0);
+    const maxTarget = [...targets, ...currentTurnTargets].reduce((best, span) => Math.max(best, span.tokens), 0);
+    const actionable = qualifyingRanges.length > 0 || targetTotal >= threshold;
+    const bestTokens = Math.max(maxRange, maxTarget, targetTotal);
+    return { actionable, bestTokens, offers, ranges, targets, currentTurnRanges, currentTurnTargets };
+}
+function canPrecheckCandidates(session, measured) {
+    return session !== undefined
+        && Array.isArray(session.surface?.nodes)
+        && typeof session.eventAt === 'function'
+        && Array.isArray(measured?.nodes);
+}
 const windowRule = z.object({
     maxWindowTokens: z.number().step(1).min(1).required(),
     ratio: z.number().min(0.01).max(1).required(),
@@ -230,9 +296,10 @@ export function nudgePressure(totalTokens, window, step, state, config, burst = 
     return { nudge: true, reason: 'interval', state: next, tokens: totalTokens, window };
 }
 /**
- * Resolve model info, price the session and apply the pure nudge decision.
+ * Resolve model info, price the session and evaluate the pure nudge decision
+ * without committing reminder cadence state yet.
  */
-async function shouldNudge(ctx, agent, payload, config, turnStart, checked, stillEnabled) {
+async function evaluateNudge(ctx, agent, payload, config, turnStart, checked, stillEnabled) {
     const measured = ctx.tokenMeter.measure(agent.session);
     const info = await ctx.llm.resolveModelInfo(payload.modelSelection.provider, payload.modelSelection.model, payload.signal);
     if (payload.signal.aborted || !stillEnabled())
@@ -246,18 +313,26 @@ async function shouldNudge(ctx, agent, payload, config, turnStart, checked, stil
     const baseline = !turnStart && checked !== undefined
         && (previous === undefined || checked.lastStep >= previous.lastStep) ? checked : previous;
     const decision = nudgePressure(measured.totalTokens, info.context?.contextWindow, step, baseline, effective, { strongEnabled: !coolingDown && rejectedTurns.get(agent.session) !== payload.turn, turnStart });
-    if (decision.state !== undefined)
-        states.set(agent, decision.state);
-    return { nudge: decision.nudge, reason: decision.reason, tokens: decision.tokens, window: decision.window, ratio: effective.ratio };
+    return {
+        nudge: decision.nudge,
+        reason: decision.reason,
+        tokens: decision.tokens,
+        window: decision.window,
+        ratio: effective.ratio,
+        step,
+        nextState: decision.nudge ? decision.state : undefined,
+        measured,
+    };
 }
 /**
  * Register the pre-step nudge listener and the approval audit that pauses the
  * strong cadence for the rest of the turn in which a user declined a compaction.
  * @param ctx - plugin context.
  * @param raw - plugin-level nudge configuration.
+ * @param candidateOptions - live options for the local target builder pre-check.
  * @returns a disposer that removes both listeners.
  */
-export function registerNudge(ctx, raw = {}) {
+export function registerNudge(ctx, raw = {}, candidateOptions = () => ({})) {
     // A settled attempt is released only at the next step, after the entire tool
     // batch has finished. Otherwise a concurrent call could slip past the guard.
     let locks = new WeakMap();
@@ -273,6 +348,7 @@ export function registerNudge(ctx, raw = {}) {
     const stepEpochs = new WeakMap();
     const askedTurns = new WeakMap();
     const pendingQuestions = new Map();
+    const emptyPrechecks = new WeakMap();
     let lockGeneration = 0;
     let enabledGeneration = 0;
     // Loader emits this on the owning fiber after committing volatile references.
@@ -423,6 +499,7 @@ export function registerNudge(ctx, raw = {}) {
             pendingQuestions.get(previousSession)?.abort();
             states.delete(agent);
             readings.delete(agent);
+            emptyPrechecks.delete(agent);
             successfulCompactions.delete(agent);
         }
         const turnStart = previousSession !== agent.session || lastTurns.get(agent) !== payload.turn;
@@ -431,6 +508,7 @@ export function registerNudge(ctx, raw = {}) {
             strongBursts.delete(agent);
             escalations.delete(agent);
             escalationBursts.delete(agent);
+            emptyPrechecks.delete(agent);
             pendingQuestions.get(agent.session)?.abort();
         }
         const lock = locks.get(agent);
@@ -471,7 +549,7 @@ export function registerNudge(ctx, raw = {}) {
             && (typeof raw === 'function' ? raw() : raw).enabled !== false;
         let pressure;
         try {
-            pressure = await shouldNudge(ctx, agent, payload, config, turnStart, strongBursts.has(agent) ? undefined : checked.get(agent), stillEnabled);
+            pressure = await evaluateNudge(ctx, agent, payload, config, turnStart, strongBursts.has(agent) ? undefined : checked.get(agent), stillEnabled);
         }
         catch {
             // A missed step breaks the consecutive sequence; preserve any check cooldown.
@@ -482,6 +560,47 @@ export function registerNudge(ctx, raw = {}) {
             }
             return decision;
         }
+        const precheckCandidates = () => {
+            if (!canPrecheckCandidates(agent.session, pressure.measured))
+                return { status: 'unavailable' };
+            const options = candidateOptions();
+            const currentTurn = options.currentTurnCandidates === true;
+            const retainSteps = options.currentTurnRetainSteps;
+            const replaceGeneration = agent.session.surface.replaceGeneration;
+            const cached = emptyPrechecks.get(agent);
+            if (cached !== undefined
+                && cached.session === agent.session
+                && cached.turn === payload.turn
+                && cached.replaceGeneration === replaceGeneration
+                && cached.currentTurnCandidates === currentTurn
+                && cached.currentTurnRetainSteps === retainSteps
+                && (!currentTurn || cached.step === pressure.step)) {
+                return { status: 'empty' };
+            }
+            try {
+                const offers = buildTargets(ctx, agent.session, options);
+                const summary = evaluateActionableCandidates(agent.session, offers);
+                if (!summary.actionable) {
+                    emptyPrechecks.set(agent, {
+                        session: agent.session,
+                        turn: payload.turn,
+                        replaceGeneration,
+                        currentTurnCandidates: currentTurn,
+                        currentTurnRetainSteps: retainSteps,
+                        step: pressure.step,
+                    });
+                    return { status: 'empty' };
+                }
+                emptyPrechecks.delete(agent);
+                return { status: 'actionable', summary };
+            }
+            catch {
+                // Never interrupt a step because local candidate pre-check failed.
+                return { status: 'empty' };
+            }
+        };
+        let precheckResult;
+        const getPrecheck = () => (precheckResult ??= precheckCandidates());
         const latestConfig = nudgeConfig(typeof raw === 'function' ? raw() : raw);
         const effective = nudgeConfigForWindow({ ...config, ...latestConfig }, pressure.window);
         const high = effective.strongRatio > 0 && pressure.window !== undefined && pressure.window > 0
@@ -493,7 +612,7 @@ export function registerNudge(ctx, raw = {}) {
             escalation = undefined;
         }
         if (escalation?.work && high && askedTurns.get(agent.session) !== payload.turn
-            && !pendingQuestions.has(agent.session)) {
+            && !pendingQuestions.has(agent.session) && getPrecheck().status !== 'empty') {
             // ask() enforces exact live ordinary-session ownership, including rejecting subagents.
             askedTurns.set(agent.session, payload.turn);
             const controller = new AbortController();
@@ -553,6 +672,13 @@ export function registerNudge(ctx, raw = {}) {
             escalationBursts.delete(agent);
             return decision;
         }
+        // Pre-check local actionable candidates before committing reminder state,
+        // advancing strong bursts, or arming the turn-start tool guard.
+        if (getPrecheck().status === 'empty') {
+            return decision;
+        }
+        if (pressure.nextState !== undefined)
+            states.set(agent, pressure.nextState);
         if (pressure.reason === 'strong') {
             const count = (strongBursts.get(agent) ?? 0) + 1;
             const escalationCount = (escalationBursts.get(agent) ?? 0) + 1;

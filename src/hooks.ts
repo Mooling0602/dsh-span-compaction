@@ -55,10 +55,11 @@ export interface HooksConfig {
  */
 export function mountHooks(ctx: Context, config: HooksConfig): () => void {
   const toolsEnabled = () => readLive(config.toolsEnabled) !== false
-  const stopTools = registerCompressTools(ctx, toolsEnabled, () => ({
+  const candidateOptions = () => ({
     currentTurnCandidates: readLive(config.currentTurnCandidates) === true,
     currentTurnRetainSteps: readLive(config.currentTurnRetainSteps),
-  }))
+  })
+  const stopTools = registerCompressTools(ctx, toolsEnabled, candidateOptions)
   // A reminder without the tools would point the model at two tools it cannot
   // call, so hiding the tools pauses the reminder instead of leaving it to fire.
   const stopNudge = registerNudge(ctx, () => ({
@@ -70,7 +71,7 @@ export function mountHooks(ctx: Context, config: HooksConfig): () => void {
     minTokens: readLive(config.nudgeMinTokens),
     windowRules: readLive(config.nudgeWindowRules),
     everySteps: readLive(config.nudgeEverySteps),
-  }))
+  }), candidateOptions)
   return () => {
     stopNudge()
     stopTools()

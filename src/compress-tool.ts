@@ -34,12 +34,12 @@ const MAX_RANGES = 5
 /** Minimum priced tokens a span must cover before it is offered as a cut point. */
 const MIN_TARGET_TOKENS = 500
 /** Smallest aggregated range worth offering on its own. */
-const MIN_RANGE_TOKENS = 5_000
+export const MIN_RANGE_TOKENS = 5_000
 
 // Early 0.2.2 candidates do not export the dedicated context error.
 const ToolContextUnavailableError = toolRuntime.ToolContextUnavailableError ?? Error
 /** One priced, compactable span. */
-interface TargetSpan {
+export interface TargetSpan {
   start: SessionSeq
   end: SessionSeq
   tokens: number
@@ -48,7 +48,7 @@ interface TargetSpan {
 }
 
 /** Result value of `compact_targets`. */
-interface TargetsValue {
+export interface TargetsValue {
   /** Single safe cut points, largest first. */
   targets: TargetSpan[]
   /** Suggested balanced ranges in the finished history. */
