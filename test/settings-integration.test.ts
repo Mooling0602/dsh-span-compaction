@@ -51,7 +51,10 @@ test('built plugin saves through real settings and profile editor', { timeout: 1
     assert.equal(describe().value.spanBudgetTokens, 123456)
     await ctx.configEditor.edit(entry, (raw: Record<string, unknown>) => ({ ...raw, nudgeEnabled: false }))
     assert.equal(describe().value.nudgeEnabled, false)
-    assert.equal(describe().value.nudgeStrongRepeats, 3)
+    assert.equal(describe().value.nudgeStrongRepeats, 2)
+    assert.equal(describe().value.nudgeInlineTargets, false)
+    await ctx.settings.mutate('span-compaction', [{ op: 'set', path: ['nudgeInlineTargets'], value: true }], describe().revision)
+    assert.equal(describe().value.nudgeInlineTargets, true)
     await ctx.settings.mutate('span-compaction', [{ op: 'set', path: ['nudgeStrongRepeats'], value: 10 }], describe().revision)
     assert.equal(describe().value.nudgeStrongRepeats, 10)
     for (const value of [0, 11, 1.5]) {

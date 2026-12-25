@@ -27,6 +27,7 @@ export type LocaleKey =
   | 'ratio' | 'ratioHint'
   | 'strongRatio' | 'strongRatioHint'
   | 'strongRepeats' | 'strongRepeatsHint'
+  | 'inlineTargets' | 'inlineTargetsHint'
   | 'minTokens' | 'minTokensHint'
   | 'everySteps' | 'everyStepsHint'
   | 'windowRules' | 'windowRulesHint' | 'windowRulesInvalid' | 'windowMax' | 'windowRatio' | 'windowStrong' | 'windowMin' | 'rule' | 'addRule' | 'removeRule' | 'noRules'
@@ -58,7 +59,9 @@ export const en: Record<LocaleKey, string> = {
   strongRatio: 'Strong reminder threshold',
   strongRatioHint: 'Default 0.25. At this share of the window eligible steps carry consecutive reminders before cooldown; a declined compaction pauses them for the rest of that turn.',
   strongRepeats: 'Consecutive strong reminders',
-  strongRepeatsHint: 'Default 3; integer 1–10. The first reminder counts toward the total; after reminders on consecutive steps reach this count, the strong cadence enters cooldown.',
+  strongRepeatsHint: 'Default 2; integer 1–10. The first reminder counts toward the total; after reminders on consecutive steps reach this count, the strong cadence enters cooldown.',
+  inlineTargets: 'Inline candidate snapshot',
+  inlineTargetsHint: 'Default off. Includes up to 5 locally pre-checked candidates (with turn scope and bounded start/end previews) on turn-start reminders and the first strong reminder of each burst. Structural boundaries are pre-checked by the plugin, not a guarantee of semantic safety.',
   minTokens: 'Minimum tokens before a reminder',
   minTokensHint: 'Default 100,000. With an unknown context window, twice this count is required.',
   everySteps: 'Steps between reminders',
@@ -107,7 +110,9 @@ export const zh: Record<LocaleKey, string> = {
   strongRatio: '强提醒阈值',
   strongRatioHint: '默认 0.25。达到窗口该比例后符合条件的步骤连续提醒指定次数，再进入冷却；用户拒绝压缩只暂停当前轮次的强提醒。',
   strongRepeats: '连续强提醒次数',
-  strongRepeatsHint: '默认 3，范围为 1–10 的整数。首条提醒计入总次数；连续步骤提醒达到此次数后进入冷却。',
+  strongRepeatsHint: '默认 2，范围为 1–10 的整数。首条提醒计入总次数；连续步骤提醒达到此次数后进入冷却。',
+  inlineTargets: '提醒内联候选快照',
+  inlineTargetsHint: '默认关闭。开启后在新轮首步提醒和每轮连续强提醒的第 1 次中附带至多 5 条本地候选（含轮次归属与有界首尾预览）。结构边界已由插件初步校验，不代表语义安全。',
   minTokens: '触发提醒的最少 token',
   minTokensHint: '默认 100,000。模型窗口未知时，需达到该数值的两倍。',
   everySteps: '提醒间隔步数',

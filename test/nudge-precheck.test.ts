@@ -80,6 +80,7 @@ function precheckHost(opts: {
   ratio?: number
   strongRatio?: number
   strongRepeats?: number
+  inlineTargets?: boolean
   minTokens?: number
   everySteps?: number
   window?: number
@@ -127,7 +128,8 @@ function precheckHost(opts: {
       enforce: opts.enforce ?? false,
       ratio: opts.ratio ?? 0.2,
       strongRatio: opts.strongRatio ?? 0.3,
-      strongRepeats: opts.strongRepeats ?? 3,
+      strongRepeats: opts.strongRepeats ?? 2,
+      inlineTargets: opts.inlineTargets ?? false,
       minTokens: opts.minTokens ?? 100_000,
       everySteps: opts.everySteps ?? 10,
     }),
@@ -383,5 +385,89 @@ test('pre-check failure never interrupts a step', async () => {
     const decision = await h.step(agent, 1, 1)
     assert.equal(decision.kind, 'enter')
     assert.equal(decision.messages.length, 0)
+  } finally { h.dispose() }
+})
+
+test('inlineTargets injects snapshot on first strong reminder only, omits duplicate on second, then escalates to user', async () => {
+  const h = precheckHost({ inlineTargets: true, strongRatio: 0.25 })
+  const { agent } = h.createAgent([
+    { seq: 0, type: 'system/message', tokens: 40_000 },
+    { seq: 1, type: 'user/message', tokens: 600, source: { kind: 'compact-checkpoint' }, text: 'Old checkpoint' },
+    { seq: 2, type: 'user/message', tokens: 5_419, source: { kind: 'skill-catalog' }, text: '<system-reminder> available skills' },
+    { seq: 3, type: 'user/message', tokens: 80_000, source: { kind: 'user' }, text: 'Start of completed task 1' },
+    { seq: 4, type: 'assistant/message', tokens: 120_000, text: 'Final summary of completed task 1' },
+    { seq: 5, type: 'turn/start', tokens: 0, onSurface: false },
+    { seq: 6, type: 'user/message', tokens: 60_000, source: { kind: 'user' }, text: 'Begin task 2' },
+  ])
+  try {
+    // Step 1 (1st strong reminder in default 2-repeat burst): includes inline candidate snapshot.
+    const first = await h.step(agent, 2, 1)
+    assert.equal(first.messages.length, 1)
+    assert.equal(first.messages[0].source.inlineTargets, true)
+    const firstText = first.messages[0].content[0].text
+    assert.match(firstText, /Up to 206,019 tokens of completed earlier turns/)
+    assert.match(firstText, /pre-checked by the plugin/)
+    const match = firstText.match(/<span-compaction-candidates>([\s\S]*?)<\/span-compaction-candidates>/)
+    assert.ok(match, 'first strong reminder must embed inline candidate JSON')
+    const snapshot = JSON.parse(match![1]!)
+    assert.equal(snapshot.candidates[0].kind, 'range')
+    assert.equal(snapshot.candidates[0].scope, 'earlier_turns')
+    assert.equal(snapshot.candidates[0].start, 1)
+    assert.equal(snapshot.candidates[0].end, 4)
+    // Start node is a compact-checkpoint so startPreview is omitted by source allowlist,
+    // while end node is an assistant reply so endPreview is shown.
+    assert.equal('startPreview' in snapshot.candidates[0], false)
+    assert.equal(snapshot.candidates[0].endPreview, 'Final summary of completed task 1')
+    // Bare checkpoint node 1 and skill-catalog node 2 must not appear as standalone target candidates.
+    assert.ok(snapshot.candidates.every((c: any) => !(c.kind === 'target' && (c.start === 1 || c.start === 2))))
+
+    // Step 2 (2nd strong reminder in default 2-repeat burst): concise follow-up without duplicate JSON.
+    const second = await h.step(agent, 2, 2)
+    assert.equal(second.messages.length, 1)
+    assert.equal(second.messages[0].source.inlineTargets, undefined)
+    const secondText = second.messages[0].content[0].text
+    assert.match(secondText, /already provided earlier in this reminder burst/)
+    assert.doesNotMatch(secondText, /<span-compaction-candidates>/)
+
+    // Model ignores both strong reminders and performs ordinary work -> Step 3 asks the user.
+    h.workResult(agent, 'read')
+    const third = await h.step(agent, 2, 3)
+    assert.equal(h.askCalls(), 1)
+    assert.equal(third.messages.length, 1)
+    assert.equal(third.messages[0].source.kind, 'user')
+  } finally { h.dispose() }
+})
+
+test('inlineTargets also covers turn-start reminders between ratio and strongRatio, quotes agent-message previews, and skips interval reminders', async () => {
+  const h = precheckHost({ inlineTargets: true, ratio: 0.2, strongRatio: 0.3, everySteps: 2 })
+  const { agent, store } = h.createAgent([
+    { seq: 0, type: 'system/message', tokens: 40_000 },
+    { seq: 1, type: 'user/message', tokens: 80_000, source: { kind: 'agent-message' }, text: 'Parent task handoff request' },
+    { seq: 2, type: 'assistant/message', tokens: 100_000, text: 'Prior task completed reply' },
+    { seq: 3, type: 'turn/start', tokens: 0, onSurface: false },
+    { seq: 4, type: 'user/message', tokens: 5_000, source: { kind: 'agent-message' }, text: 'New task in 22.5% range' },
+  ])
+  try {
+    // 22.5% on turn start -> turn reminder WITH inline candidate snapshot.
+    const turnMsg = await h.step(agent, 2, 1)
+    assert.equal(turnMsg.messages.length, 1)
+    assert.equal(turnMsg.messages[0].source.inlineTargets, true)
+    const turnText = turnMsg.messages[0].content[0].text
+    assert.match(turnText, /A new task starts while context is still large/)
+    assert.match(turnText, /<span-compaction-candidates>/)
+    const match = turnText.match(/<span-compaction-candidates>([\s\S]*?)<\/span-compaction-candidates>/)
+    assert.ok(match)
+    const snapshot = JSON.parse(match![1]!)
+    assert.equal(snapshot.candidates[0].startPreview, 'Parent task handoff request')
+    assert.equal(snapshot.candidates[0].endPreview, 'Prior task completed reply')
+    assert.equal(snapshot.candidates[0].scope, 'earlier_turns')
+
+    // Later interval reminder at 24% -> plain interval reminder WITHOUT inline snapshot.
+    await h.step(agent, 2, 2)
+    store.add({ seq: 5, type: 'assistant/message', tokens: 15_000, text: 'Mid-turn work' })
+    const intervalMsg = await h.step(agent, 2, 3)
+    assert.equal(intervalMsg.messages.length, 1)
+    assert.equal(intervalMsg.messages[0].source.inlineTargets, undefined)
+    assert.doesNotMatch(intervalMsg.messages[0].content[0].text, /<span-compaction-candidates>/)
   } finally { h.dispose() }
 })

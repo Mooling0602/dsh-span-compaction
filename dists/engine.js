@@ -137,8 +137,11 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
             .description('Strong reminder threshold (0.01–1): at this share of the window, eligible steps carry consecutive reminders before cooldown; a declined compaction pauses them for that turn.')
             .i18n({ zh: '强提醒阈值（0.01–1）：达到窗口该比例后，符合条件的步骤连续提醒指定次数，再进入冷却；用户拒绝压缩则暂停当前轮次的强提醒。' }).volatile(),
         nudgeStrongRepeats: z.number().step(1).min(1).max(10).default(DEFAULT_NUDGE_STRONG_REPEATS)
-            .description('Consecutive strong reminders (integer 1–10, default 3), including the first reminder; after reminders on consecutive steps, the strong cadence enters cooldown.')
-            .i18n({ zh: '连续强提醒总次数（1–10 的整数，默认 3），首条计入总次数；连续步骤提醒达到次数后进入冷却。' }).volatile(),
+            .description('Consecutive strong reminders (integer 1–10, default 2), including the first reminder; after reminders on consecutive steps, the strong cadence enters cooldown.')
+            .i18n({ zh: '连续强提醒总次数（1–10 的整数，默认 2），首条计入总次数；连续步骤提醒达到次数后进入冷却。' }).volatile(),
+        nudgeInlineTargets: z.boolean().default(false)
+            .description('Include a bounded locally computed snapshot of up to 5 actionable candidates (with explicit turn scope and bounded start/end previews) on turn-start reminders and the first strong reminder of each burst. Structural boundaries are pre-checked by the plugin, not a guarantee of semantic safety; compact_targets remains available.')
+            .i18n({ zh: '在新轮首步提醒与每轮连续强提醒的第 1 次中附带本地计算的至多 5 条可行动候选快照（含轮次归属与有界首尾预览）。结构边界已由插件初步校验，不代表语义安全；compact_targets 仍可使用。' }).volatile(),
         nudgeMinTokens: z.number().step(1).min(0).default(DEFAULT_NUDGE_MIN_TOKENS)
             .description('Minimum tokens for a reminder. With an unknown window, twice this count is required.')
             .i18n({ zh: '提醒最低 token 数；模型窗口未知时，需达到该数值的两倍。' }).volatile(),
@@ -169,7 +172,7 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
     constructor(ctx, config = {}) {
         // These keys belong to this plugin, not to the stock engine, and the stock
         // resolver rejects keys it does not know.
-        const { spanBudgetTokens = DEFAULT_SPAN_BUDGET_TOKENS, thresholdRatio: thresholdRatioLive, takeoverPresets: _takeoverPresets, toolsEnabled: _toolsEnabled, currentTurnCandidates: _currentTurnCandidates, currentTurnRetainSteps: _currentTurnRetainSteps, nudgeEnabled: _nudgeEnabled, nudgeEnforce: _nudgeEnforce, nudgeRatio: _nudgeRatio, nudgeStrongRatio: _nudgeStrongRatio, nudgeStrongRepeats: _nudgeStrongRepeats, nudgeMinTokens: _nudgeMinTokens, nudgeWindowRules: _nudgeWindowRules, nudgeEverySteps: _nudgeEverySteps, approveCompact: _approveCompact, exemptTargets: _exemptTargets, debugEnabled: _debugEnabled, ...stock } = config;
+        const { spanBudgetTokens = DEFAULT_SPAN_BUDGET_TOKENS, thresholdRatio: thresholdRatioLive, takeoverPresets: _takeoverPresets, toolsEnabled: _toolsEnabled, currentTurnCandidates: _currentTurnCandidates, currentTurnRetainSteps: _currentTurnRetainSteps, nudgeEnabled: _nudgeEnabled, nudgeEnforce: _nudgeEnforce, nudgeRatio: _nudgeRatio, nudgeStrongRatio: _nudgeStrongRatio, nudgeStrongRepeats: _nudgeStrongRepeats, nudgeInlineTargets: _nudgeInlineTargets, nudgeMinTokens: _nudgeMinTokens, nudgeWindowRules: _nudgeWindowRules, nudgeEverySteps: _nudgeEverySteps, approveCompact: _approveCompact, exemptTargets: _exemptTargets, debugEnabled: _debugEnabled, ...stock } = config;
         // The flat schema above owns keys from both host generations. The Loader
         // may materialize every schema key as an own property with value
         // `undefined`; remove those placeholders for keys the mounted stock engine

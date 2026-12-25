@@ -553,11 +553,10 @@ test('default burst survives lookup and blocked tool calls before cooling', asyn
     assert.equal(h.denied(a), true)
     assert.equal((await h.step(a, 1, 2)).messages.length, 1)
     assert.equal(h.denied(a), false)
-    assert.equal((await h.step(a, 1, 3)).messages.length, 1)
-    assert.equal((await h.step(a, 1, 4)).messages.length, 0)
+    assert.equal((await h.step(a, 1, 3)).messages.length, 0)
     a.session.tokens = 816
-    for (let step = 5; step < 13; step++) assert.equal((await h.step(a, 1, step)).messages.length, 0)
-    assert.match((await h.step(a, 1, 13)).messages[0].content[0].text, /Context pressure is high/)
+    for (let step = 4; step < 12; step++) assert.equal((await h.step(a, 1, step)).messages.length, 0)
+    assert.match((await h.step(a, 1, 12)).messages[0].content[0].text, /Context pressure is high/)
   } finally { h.dispose() }
 })
 

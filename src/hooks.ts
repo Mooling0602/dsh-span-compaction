@@ -35,6 +35,8 @@ export interface HooksConfig {
   nudgeStrongRatio?: LiveValue<number>
   /** Consecutive strong reminders, including the first. */
   nudgeStrongRepeats?: LiveValue<number>
+  /** Include a bounded local candidate snapshot on turn-start and first strong reminders. */
+  nudgeInlineTargets?: LiveValue<boolean>
   /** Absolute token floor the reminder waits for. */
   nudgeMinTokens?: LiveValue<number>
   nudgeWindowRules?: LiveValue<NudgeWindowRule[]>
@@ -68,6 +70,7 @@ export function mountHooks(ctx: Context, config: HooksConfig): () => void {
     ratio: readLive(config.nudgeRatio),
     strongRatio: readLive(config.nudgeStrongRatio),
     strongRepeats: readLive(config.nudgeStrongRepeats),
+    inlineTargets: readLive(config.nudgeInlineTargets),
     minTokens: readLive(config.nudgeMinTokens),
     windowRules: readLive(config.nudgeWindowRules),
     everySteps: readLive(config.nudgeEverySteps),

@@ -136,9 +136,37 @@ function previewNode(session, seq) {
     }
     const text = parts.join(' ').replace(/\s+/g, ' ').trim();
     if (text.length > 0)
-        return text.slice(0, PREVIEW_CHARS);
+        return Array.from(text).slice(0, PREVIEW_CHARS).join('');
     // Tool-bearing nodes often carry no text block; a role label still identifies them.
     return `⟨${message.role} message⟩`;
+}
+/**
+ * Read a bounded preview for an inline reminder candidate.
+ *
+ * Ordinary user text, incoming subagent task messages (`agent-message`),
+ * assistant text and tool results are already visible to the model, so they
+ * may be quoted as reference data. Plugin reminders, checkpoints, runtime
+ * context and other source kinds are excluded rather than guessed from their
+ * text. Truncation counts Unicode code points via {@link previewNode}.
+ *
+ * @param session - session owning the candidate node.
+ * @param seq - surface seq to preview (range start, range end, or single node).
+ * @returns a bounded preview, or undefined when the node is not quotable.
+ */
+export function previewInlineTarget(session, seq) {
+    const event = session.eventAt(seq);
+    if (event === undefined)
+        return undefined;
+    if (event.type === 'user/message') {
+        const kind = event.data.source?.kind;
+        if (kind !== 'user' && kind !== 'agent-message')
+            return undefined;
+    }
+    else if (event.type !== 'assistant/message' && event.type !== 'tool/result') {
+        return undefined;
+    }
+    const preview = previewNode(session, seq);
+    return preview.length > 0 ? preview : undefined;
 }
 /**
  * Whether a cut immediately before `seq` is tool-pairing balanced.

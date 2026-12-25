@@ -40,6 +40,7 @@ export function mountHooks(ctx, config) {
         ratio: readLive(config.nudgeRatio),
         strongRatio: readLive(config.nudgeStrongRatio),
         strongRepeats: readLive(config.nudgeStrongRepeats),
+        inlineTargets: readLive(config.nudgeInlineTargets),
         minTokens: readLive(config.nudgeMinTokens),
         windowRules: readLive(config.nudgeWindowRules),
         everySteps: readLive(config.nudgeEverySteps),

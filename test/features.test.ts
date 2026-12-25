@@ -5,7 +5,20 @@
  */
 
 import assert from 'node:assert/strict'
-import { buildReminder, buildStrongReminder, buildTurnReminder, nudgePressure, nextStepCounter, nudgeConfigForWindow, nudgeWindowRulesSchema, DEFAULT_NUDGE_STRONG_REPEATS } from '../src/nudge.ts'
+import {
+  boundInlinePreview,
+  buildReminder,
+  buildStrongReminder,
+  buildTurnReminder,
+  DEFAULT_NUDGE_STRONG_REPEATS,
+  inlineTargetPayload,
+  MAX_INLINE_PREVIEW_CHARS,
+  nextStepCounter,
+  nudgeConfigForWindow,
+  nudgePressure,
+  nudgeWindowRulesSchema,
+  serializeInlinePayload,
+} from '../src/nudge.ts'
 import type { NudgeConfig, NudgeState } from '../src/nudge.ts'
 import { planRangeBlocks } from '../src/compress-tool.ts'
 
@@ -38,15 +51,98 @@ const cfg = (over: Partial<Required<NudgeConfig>> = {}): Required<NudgeConfig> =
   strongRatio: 0.25,
   minTokens: 50_000,
   everySteps: 8,
-  strongRepeats: 3,
+  strongRepeats: 2,
+  inlineTargets: false,
   windowRules: [],
   ...over,
 })
 
-test('strong repeat default is three and window rules preserve its configured value', () => {
-  assert.equal(DEFAULT_NUDGE_STRONG_REPEATS, 3)
+test('strong repeat default is two and window rules preserve its configured value', () => {
+  assert.equal(DEFAULT_NUDGE_STRONG_REPEATS, 2)
   const config = cfg({ strongRepeats: 10, windowRules: [{ maxWindowTokens: 1000, ratio: 0.2, strongRatio: 0.5, minTokens: 0 }] })
   assert.equal(nudgeConfigForWindow(config, 1000).strongRepeats, 10)
+})
+
+test('inline candidate payload escapes markup, truncates by code points, includes scope and start/end previews, and respects byte budget', () => {
+  const emoji = '🚀'.repeat(MAX_INLINE_PREVIEW_CHARS + 10)
+  const bounded = boundInlinePreview(`  hello\u0000\nworld  ${emoji}`)
+  assert.equal(Array.from(bounded).length, MAX_INLINE_PREVIEW_CHARS)
+  assert.equal(bounded.includes('\u0000'), false)
+
+  const escaped = serializeInlinePayload({ text: '</span-compaction-candidates>&\u2028\u2029' })
+  assert.equal(escaped.includes('</span-compaction-candidates>'), false)
+  assert.match(escaped, /\\u003c\/span-compaction-candidates\\u003e\\u0026\\u2028\\u2029/)
+
+  const raw = inlineTargetPayload(
+    {
+      ranges: [{ start: 10, end: 50, tokens: 120_000, nodes: 18 }],
+      currentTurnRanges: [{ start: 60, end: 80, tokens: 40_000, nodes: 6 }],
+      targets: [{ start: 12, end: 12, tokens: 8_000, nodes: 1 }],
+      currentTurnTargets: [],
+      totalTokens: 310_000,
+      compactableTokens: 120_000,
+    },
+    5,
+    4096,
+    seq => ({ 10: 'Start of turn 1', 50: 'Final reply of turn 1', 60: 'Step 1', 80: 'Step 4', 12: 'Single node' }[seq]),
+  )
+  assert.ok(raw)
+  const parsed = JSON.parse(raw!)
+  assert.match(parsed.note, /pre-checked by the plugin/)
+  assert.equal(parsed.candidates.length, 3)
+  assert.deepEqual(parsed.candidates[0], {
+    kind: 'range',
+    scope: 'earlier_turns',
+    start: 10,
+    end: 50,
+    tokens: 120_000,
+    nodes: 18,
+    startPreview: 'Start of turn 1',
+    endPreview: 'Final reply of turn 1',
+  })
+  assert.equal(parsed.candidates[1].scope, 'current_turn')
+  assert.equal(parsed.candidates[1].startPreview, 'Step 1')
+  assert.equal(parsed.candidates[1].endPreview, 'Step 4')
+  assert.equal(parsed.candidates[2].preview, 'Single node')
+  assert.equal('startPreview' in parsed.candidates[2], false)
+
+  const tight = inlineTargetPayload(
+    {
+      ranges: [{ start: 10, end: 50, tokens: 120_000, nodes: 18 }],
+      currentTurnRanges: [],
+      targets: [{ start: 12, end: 12, tokens: 8_000, nodes: 1 }],
+      currentTurnTargets: [],
+      totalTokens: 310_000,
+      compactableTokens: 120_000,
+    },
+    5,
+    460,
+    () => 'x'.repeat(200),
+  )
+  assert.ok(tight)
+  assert.ok(new TextEncoder().encode(tight!).length <= 460)
+
+  const strongInline = buildStrongReminder(
+    { tokens: 300_000, window: 1_000_000, ratio: 0.2 },
+    { inlineTargets: raw, actionableTokens: 120_000, earlierTurnsOnly: true },
+  )
+  assert.match(strongInline, /Up to 120,000 tokens of completed earlier turns/)
+  assert.match(strongInline, /pre-checked by the plugin/)
+  assert.match(strongInline, /<span-compaction-candidates>/)
+
+  const strongFollowUp = buildStrongReminder(
+    { tokens: 305_000, window: 1_000_000, ratio: 0.2 },
+    { inlineFollowUp: true },
+  )
+  assert.match(strongFollowUp, /already provided earlier in this reminder burst/)
+  assert.doesNotMatch(strongFollowUp, /<span-compaction-candidates>/)
+
+  const turnInline = buildTurnReminder(
+    { tokens: 220_000, window: 1_000_000, ratio: 0.2 },
+    { inlineTargets: raw, actionableTokens: 120_000, earlierTurnsOnly: true },
+  )
+  assert.match(turnInline, /Up to 120,000 tokens of completed earlier turns/)
+  assert.match(turnInline, /<span-compaction-candidates>/)
 })
 
 test('window rules validate all fields and reject duplicates or inverted thresholds', () => {

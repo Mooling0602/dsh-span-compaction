@@ -239,6 +239,6 @@ test('the page renders from the official primitives, not a bundled copy', () => 
   assert.equal(typeof client.SpanSettingsPage, 'function')
   assert.deepEqual(client.FIELDS.map(({ field }) => field), [
     'spanBudgetTokens', 'thresholdRatio', 'toolsEnabled', 'currentTurnCandidates', 'currentTurnRetainSteps', 'nudgeEnabled', 'nudgeEnforce',
-    'nudgeRatio', 'nudgeStrongRatio', 'nudgeStrongRepeats', 'nudgeMinTokens', 'nudgeEverySteps', 'approveCompact', 'exemptTargets', 'debugEnabled',
+    'nudgeRatio', 'nudgeStrongRatio', 'nudgeStrongRepeats', 'nudgeInlineTargets', 'nudgeMinTokens', 'nudgeEverySteps', 'approveCompact', 'exemptTargets', 'debugEnabled',
   ])
 })

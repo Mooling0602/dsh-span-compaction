@@ -89,7 +89,8 @@ const FIELDS: SpanFieldStates = {
   nudgeEnforce: { text: 'off', overridden: false, invalid: false },
   nudgeRatio: { text: '0.7', overridden: false, invalid: false },
   nudgeStrongRatio: { text: '0.25', overridden: false, invalid: false },
-  nudgeStrongRepeats: { text: '3', overridden: false, invalid: false },
+  nudgeStrongRepeats: { text: '2', overridden: false, invalid: false },
+  nudgeInlineTargets: { text: 'off', overridden: false, invalid: false },
   nudgeMinTokens: { text: '50000', overridden: false, invalid: false },
   nudgeEverySteps: { text: '8', overridden: false, invalid: false },
   approveCompact: { text: 'on', overridden: false, invalid: false },
@@ -146,6 +147,8 @@ test('every field is drawn with its own copy', () => {
   assert.match(markup, /提醒上下文比例/)
   assert.match(markup, /连续强提醒次数/)
   assert.match(markup, /首条提醒计入总次数/)
+  assert.match(markup, /提醒内联候选快照/)
+  assert.match(markup, /结构边界已由插件初步校验/)
   assert.match(markup, /触发提醒的最少 token/)
   assert.match(markup, /提醒间隔步数/)
   assert.match(markup, /压缩前请求确认/)
@@ -167,9 +170,10 @@ test('numbers render as inputs holding the stored value', () => {
 
 test('booleans render as switches reflecting the staged value', () => {
   const markup = render()
-  assert.equal((markup.match(/type="checkbox"/g) ?? []).length, 7)
+  assert.equal((markup.match(/type="checkbox"/g) ?? []).length, 8)
   assert.match(markup, /aria-label="推荐当前轮次较早片段" readOnly=""\/>/)
   assert.match(markup, /aria-label="强提醒工具拦截" readOnly=""\/>/)
+  assert.match(markup, /aria-label="提醒内联候选快照" readOnly=""\/>/)
   const onMarkup = render({ fields: { nudgeEnforce: { text: 'on', overridden: true, invalid: false } } })
   assert.match(onMarkup, /aria-label="强提醒工具拦截" readOnly="" checked=""/)
   assert.match(markup, /aria-label="压缩工具" readOnly="" checked=""/)
