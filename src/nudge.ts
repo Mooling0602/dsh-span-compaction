@@ -551,6 +551,19 @@ export interface NudgeState {
 
 /** Turn in which a session's user declined a compaction, when there is one. */
 const rejectedTurns = new WeakMap<Session, number>()
+/** Turn in which Auto review denied a `compact` tool call for a session. */
+const autoReviewDeniedTurns = new WeakMap<Session, number>()
+
+function isTurnBlockedByRefusal(session: Session, turn: number): boolean {
+  return rejectedTurns.get(session) === turn || autoReviewDeniedTurns.get(session) === turn
+}
+
+function isAutoReviewDenial(result: { isError?: boolean; error?: { message?: string; info?: { name?: string; code?: string } } }): boolean {
+  if (!result.isError) return false
+  const info = result.error?.info
+  if (info?.code === 'AUTO_REVIEW_DENIED' || info?.name === 'AutoReviewDeniedError') return true
+  return typeof result.error?.message === 'string' && /AUTO_REVIEW_DENIED|Auto review rejected/i.test(result.error.message)
+}
 /** Turn each session is currently in, so a rejection can name its turn. */
 const sessionTurns = new WeakMap<Session, number>()
 /** Approval requests for the compaction tool, paired with their session. */
@@ -674,7 +687,7 @@ async function evaluateNudge(
     step,
     baseline,
     effective,
-    { strongEnabled: !coolingDown && rejectedTurns.get(agent.session) !== payload.turn, turnStart },
+    { strongEnabled: !coolingDown && !isTurnBlockedByRefusal(agent.session, payload.turn), turnStart },
   )
   return {
     nudge: decision.nudge,
@@ -784,6 +797,15 @@ export function registerNudge(
     if (exec.agent === undefined) return
     const escalation = escalations.get(exec.agent as Agent)
     const dispatched = typeof exec.token === 'symbol' && escalation?.dispatched.delete(exec.token) === true
+    if (exec.name === 'compact' && isAutoReviewDenial(result)) {
+      const session = (exec.agent as Agent).session
+      autoReviewDeniedTurns.set(session, sessionTurns.get(session) ?? -1)
+      pendingQuestions.get(session)?.abort()
+      strongBursts.delete(exec.agent as Agent)
+      strongInlineSent.delete(exec.agent as Agent)
+      escalations.delete(exec.agent as Agent)
+      escalationBursts.delete(exec.agent as Agent)
+    }
     if (exec.name === 'compact' && !result.isError && result.value !== null
       && typeof result.value === 'object' && !Array.isArray(result.value) && result.value.ok === true) {
       successfulCompactions.add(exec.agent as Agent)
@@ -876,7 +898,7 @@ export function registerNudge(
       pendingQuestions.get(agent.session)?.abort()
     }
     const lock = locks.get(agent)
-    if (!config.enabled || !config.enforce || turnStart || lock?.settled || rejectedTurns.get(agent.session) === payload.turn) {
+    if (!config.enabled || !config.enforce || turnStart || lock?.settled || isTurnBlockedByRefusal(agent.session, payload.turn)) {
       locks.delete(agent)
     }
     if (decision.kind !== 'enter' || payload.signal.aborted) return decision
@@ -892,15 +914,22 @@ export function registerNudge(
       successfulCompactions.delete(agent)
       escalationBursts.delete(agent)
     }
-    if (rejectedTurns.get(agent.session) === payload.turn) {
+    if (isTurnBlockedByRefusal(agent.session, payload.turn)) {
       strongBursts.delete(agent)
       strongInlineSent.delete(agent)
     }
     let escalation = escalations.get(agent)
     if (escalation && (escalation.session !== agent.session || escalation.turn !== payload.turn
-      || escalation.compacted || rejectedTurns.get(agent.session) === payload.turn)) {
+      || escalation.compacted || isTurnBlockedByRefusal(agent.session, payload.turn))) {
       escalations.delete(agent)
       escalation = undefined
+    }
+    // When Auto review denied `compact` in this turn, silently skip all
+    // further reminders for the rest of the turn (without affecting automatic
+    // compaction or `/compact`); the next turn resets automatically.
+    if (autoReviewDeniedTurns.get(agent.session) === payload.turn) {
+      escalationBursts.delete(agent)
+      return decision
     }
     if ((strongBursts.get(agent) ?? 0) >= config.strongRepeats) {
       strongBursts.delete(agent)
@@ -998,7 +1027,7 @@ export function registerNudge(
             && !controller.signal.aborted && !payload.signal.aborted && stillEnabled()
             && escalations.get(agent) === escalation && !escalation.compacted
             && agent.session === escalation.session && lastTurns.get(agent) === payload.turn
-            && rejectedTurns.get(agent.session) !== payload.turn) {
+            && !isTurnBlockedByRefusal(agent.session, payload.turn)) {
             const info = await ctx.llm.resolveModelInfo(payload.modelSelection.provider, payload.modelSelection.model, controller.signal)
             const now = ctx.tokenMeter.measure(agent.session).totalTokens
             const currentConfig = nudgeConfig(typeof raw === 'function' ? raw() : raw)
@@ -1006,7 +1035,7 @@ export function registerNudge(
             const window = info.context?.contextWindow
             if (!controller.signal.aborted && !payload.signal.aborted && stillEnabled() && escalations.get(agent) === escalation
               && !escalation.compacted && agent.session === escalation.session && lastTurns.get(agent) === payload.turn
-              && rejectedTurns.get(agent.session) !== payload.turn && window !== undefined && window > 0
+              && !isTurnBlockedByRefusal(agent.session, payload.turn) && window !== undefined && window > 0
               && current.strongRatio > 0 && now >= current.minTokens && now >= window * current.ratio && now >= window * current.strongRatio) {
               // The user approved this reminder, so send it as a plain user
               // message instead of plugin-attributed injected context.
