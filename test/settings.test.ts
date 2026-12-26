@@ -41,6 +41,7 @@ test('the page declares one control per setting, flat and in order', () => {
     'nudgeRatio',
     'nudgeStrongRatio',
     'nudgeStrongRepeats',
+    'nudgeInlineTargets',
     'nudgeMinTokens',
     'nudgeEverySteps',
     'approveCompact',

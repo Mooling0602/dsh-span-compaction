@@ -51,13 +51,13 @@ function host(enforceDefault: boolean | null = true, repeatsDefault: number | nu
   function denied(a: ReturnType<typeof agent>, name = 'read') {
     return denial(a, name) !== undefined
   }
-  function result(a: ReturnType<typeof agent>, name: string, value: unknown, isError = false, nested = false, approvalError = false, dispatch = true, token = Symbol(name), abortedBeforeDispatch = false) {
+  function result(a: ReturnType<typeof agent>, name: string, value: unknown, isError = false, nested = false, approvalError = false, dispatch = true, token = Symbol(name), abortedBeforeDispatch = false, autoReviewDenied = false) {
     const listener = handlers.get('tools/result')
     assert.ok(listener, 'tools/result observer must be registered')
     const exec = { agent: a, name, token, ...(nested ? { parent: { token: Symbol('run_code') }, rootCallId: 'ptc' } : {}) }
     if (dispatch) handlers.get('tools/execute')!(exec, () => Promise.resolve({ isError: false, value: null, content: [] }))
     listener(exec, isError
-      ? { isError: true, error: { message: 'failed', ...(approvalError ? { info: { name: 'ApprovalError', code: 'APPROVAL_REJECTED' } } : abortedBeforeDispatch ? { info: { name: 'AbortError', code: 'ABORTED_BEFORE_DISPATCH' } } : {}) }, content: [] }
+      ? { isError: true, error: { message: autoReviewDenied ? 'Auto review rejected tool "compact"' : 'failed', ...(autoReviewDenied ? { info: { name: 'AutoReviewDeniedError', code: 'AUTO_REVIEW_DENIED' } } : approvalError ? { info: { name: 'ApprovalError', code: 'APPROVAL_REJECTED' } } : abortedBeforeDispatch ? { info: { name: 'AbortError', code: 'ABORTED_BEFORE_DISPATCH' } } : {}) }, content: [] }
       : { isError: false, value, content: [] })
   }
   function reject(a: ReturnType<typeof agent>) {
@@ -558,6 +558,66 @@ test('default burst survives lookup and blocked tool calls before cooling', asyn
     a.session.tokens = 816
     for (let step = 5; step < 13; step++) assert.equal((await h.step(a, 1, step)).messages.length, 0)
     assert.match((await h.step(a, 1, 13)).messages[0].content[0].text, /Context pressure is high/)
+  } finally { h.dispose() }
+})
+
+test('AutoReviewDeniedError on compact silently suppresses all reminders and escalation for the rest of the turn', async () => {
+  const h = host(true, 3); const a = h.agent(); h.setAsk(async () => answer(['确定']))
+  try {
+    assert.equal((await h.step(a, 1, 1)).messages.length, 1)
+    assert.equal(h.denied(a), true)
+    h.result(a, 'compact', undefined, true, false, false, false, Symbol('compact'), false, true)
+    assert.equal((await h.step(a, 1, 2)).messages.length, 0, 'strong burst must stop after Auto review denial')
+    assert.equal(h.denied(a), false, 'guard must release after Auto review denial')
+    h.result(a, 'read', {})
+    assert.equal((await h.step(a, 1, 3)).messages.length, 0)
+    assert.equal(h.questions.length, 0, 'proactive user prompt must not fire after Auto review denial')
+
+    // Later interval steps in the same turn stay completely silent (no contradictory "do not retry" reminder).
+    a.session.tokens = 900
+    for (let step = 4; step <= 15; step++) {
+      assert.equal((await h.step(a, 1, step)).messages.length, 0)
+    }
+    assert.equal(h.questions.length, 0)
+
+    // Next turn resets the turn-scoped Auto review denial.
+    const nextTurn = await h.step(a, 2, 1)
+    assert.equal(nextTurn.messages.length, 1)
+    assert.match(nextTurn.messages[0].content[0].text, /Context pressure is high/)
+  } finally { h.dispose() }
+})
+
+test('AutoReviewDeniedError aborts a pending userQuestions prompt and stays isolated per session', async () => {
+  const h = host(true, 1)
+  const a = h.agent()
+  const b = h.agent()
+  let aborted = false
+  let release!: (value: unknown) => void
+  let asked!: () => void
+  const waiting = new Promise<void>(resolve => { asked = resolve })
+  h.setAsk((req: { signal: AbortSignal }) => {
+    req.signal.addEventListener('abort', () => { aborted = true }, { once: true })
+    asked()
+    return new Promise(resolve => { release = resolve })
+  })
+  try {
+    assert.equal((await h.step(a, 1, 1)).messages.length, 1)
+    assert.equal((await h.step(b, 1, 1)).messages.length, 1)
+    h.result(a, 'read', {})
+    const pendingStep = h.step(a, 1, 2)
+    await waiting
+
+    // Auto review denies compact on session A while its confirmation prompt is pending.
+    h.result(a, 'compact', undefined, true, false, false, false, Symbol('compact'), false, true)
+    assert.equal(aborted, true, 'pending userQuestions prompt must abort on Auto review denial')
+    release(answer(['确定']))
+    assert.equal((await pendingStep).messages.length, 0, 'aborted prompt must not inject a user message')
+
+    // Session A stays silent while session B is completely unaffected.
+    assert.equal((await h.step(a, 1, 3)).messages.length, 0)
+    assert.equal(h.denied(a), false)
+    assert.equal(h.denied(b), true, 'session B guard must remain active')
+    assert.equal((await h.step(b, 2, 1)).messages.length, 1, 'session B reminders must remain unaffected')
   } finally { h.dispose() }
 })
 

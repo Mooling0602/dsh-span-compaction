@@ -35,6 +35,8 @@ export interface HooksConfig {
   nudgeStrongRatio?: LiveValue<number>
   /** Consecutive strong reminders, including the first. */
   nudgeStrongRepeats?: LiveValue<number>
+  /** Include a bounded local candidate snapshot on turn-start and first strong reminders. */
+  nudgeInlineTargets?: LiveValue<boolean>
   /** Absolute token floor the reminder waits for. */
   nudgeMinTokens?: LiveValue<number>
   nudgeWindowRules?: LiveValue<NudgeWindowRule[]>
@@ -55,10 +57,11 @@ export interface HooksConfig {
  */
 export function mountHooks(ctx: Context, config: HooksConfig): () => void {
   const toolsEnabled = () => readLive(config.toolsEnabled) !== false
-  const stopTools = registerCompressTools(ctx, toolsEnabled, () => ({
+  const candidateOptions = () => ({
     currentTurnCandidates: readLive(config.currentTurnCandidates) === true,
     currentTurnRetainSteps: readLive(config.currentTurnRetainSteps),
-  }))
+  })
+  const stopTools = registerCompressTools(ctx, toolsEnabled, candidateOptions)
   // A reminder without the tools would point the model at two tools it cannot
   // call, so hiding the tools pauses the reminder instead of leaving it to fire.
   const stopNudge = registerNudge(ctx, () => ({
@@ -67,10 +70,11 @@ export function mountHooks(ctx: Context, config: HooksConfig): () => void {
     ratio: readLive(config.nudgeRatio),
     strongRatio: readLive(config.nudgeStrongRatio),
     strongRepeats: readLive(config.nudgeStrongRepeats),
+    inlineTargets: readLive(config.nudgeInlineTargets),
     minTokens: readLive(config.nudgeMinTokens),
     windowRules: readLive(config.nudgeWindowRules),
     everySteps: readLive(config.nudgeEverySteps),
-  }))
+  }), candidateOptions)
   return () => {
     stopNudge()
     stopTools()

@@ -5,7 +5,20 @@
  */
 
 import assert from 'node:assert/strict'
-import { buildReminder, buildStrongReminder, buildTurnReminder, nudgePressure, nextStepCounter, nudgeConfigForWindow, nudgeWindowRulesSchema, DEFAULT_NUDGE_STRONG_REPEATS } from '../src/nudge.ts'
+import {
+  boundInlinePreview,
+  buildReminder,
+  buildStrongReminder,
+  buildTurnReminder,
+  DEFAULT_NUDGE_STRONG_REPEATS,
+  inlineTargetPayload,
+  MAX_INLINE_PREVIEW_CHARS,
+  nextStepCounter,
+  nudgeConfigForWindow,
+  nudgePressure,
+  nudgeWindowRulesSchema,
+  serializeInlinePayload,
+} from '../src/nudge.ts'
 import type { NudgeConfig, NudgeState } from '../src/nudge.ts'
 import { planRangeBlocks } from '../src/compress-tool.ts'
 
@@ -39,6 +52,7 @@ const cfg = (over: Partial<Required<NudgeConfig>> = {}): Required<NudgeConfig> =
   minTokens: 50_000,
   everySteps: 8,
   strongRepeats: 3,
+  inlineTargets: false,
   windowRules: [],
   ...over,
 })
@@ -47,6 +61,88 @@ test('strong repeat default is three and window rules preserve its configured va
   assert.equal(DEFAULT_NUDGE_STRONG_REPEATS, 3)
   const config = cfg({ strongRepeats: 10, windowRules: [{ maxWindowTokens: 1000, ratio: 0.2, strongRatio: 0.5, minTokens: 0 }] })
   assert.equal(nudgeConfigForWindow(config, 1000).strongRepeats, 10)
+})
+
+test('inline candidate payload escapes markup, truncates by code points, includes scope and start/end previews, and respects byte budget', () => {
+  const emoji = '🚀'.repeat(MAX_INLINE_PREVIEW_CHARS + 10)
+  const bounded = boundInlinePreview(`  hello\u0000\nworld  ${emoji}`)
+  assert.equal(Array.from(bounded).length, MAX_INLINE_PREVIEW_CHARS)
+  assert.equal(bounded.includes('\u0000'), false)
+
+  const escaped = serializeInlinePayload({ text: '</span-compaction-candidates>&\u2028\u2029' })
+  assert.equal(escaped.includes('</span-compaction-candidates>'), false)
+  assert.match(escaped, /\\u003c\/span-compaction-candidates\\u003e\\u0026\\u2028\\u2029/)
+
+  const raw = inlineTargetPayload(
+    {
+      ranges: [{ start: 10, end: 50, tokens: 120_000, nodes: 18 }],
+      currentTurnRanges: [{ start: 60, end: 80, tokens: 40_000, nodes: 6 }],
+      targets: [{ start: 12, end: 12, tokens: 8_000, nodes: 1 }],
+      currentTurnTargets: [],
+      totalTokens: 310_000,
+      compactableTokens: 120_000,
+    },
+    5,
+    4096,
+    seq => ({ 10: 'Start of turn 1', 50: 'Final reply of turn 1', 60: 'Step 1', 80: 'Step 4', 12: 'Single node' }[seq]),
+  )
+  assert.ok(raw)
+  const parsed = JSON.parse(raw!)
+  assert.match(parsed.note, /pre-checked by the plugin/)
+  assert.equal(parsed.candidates.length, 3)
+  assert.deepEqual(parsed.candidates[0], {
+    kind: 'range',
+    scope: 'earlier_turns',
+    start: 10,
+    end: 50,
+    tokens: 120_000,
+    nodes: 18,
+    startPreview: 'Start of turn 1',
+    endPreview: 'Final reply of turn 1',
+  })
+  assert.equal(parsed.candidates[1].scope, 'current_turn')
+  assert.equal(parsed.candidates[1].startPreview, 'Step 1')
+  assert.equal(parsed.candidates[1].endPreview, 'Step 4')
+  assert.equal(parsed.candidates[2].preview, 'Single node')
+  assert.equal('startPreview' in parsed.candidates[2], false)
+
+  const tight = inlineTargetPayload(
+    {
+      ranges: [{ start: 10, end: 50, tokens: 120_000, nodes: 18 }],
+      currentTurnRanges: [],
+      targets: [{ start: 12, end: 12, tokens: 8_000, nodes: 1 }],
+      currentTurnTargets: [],
+      totalTokens: 310_000,
+      compactableTokens: 120_000,
+    },
+    5,
+    460,
+    () => 'x'.repeat(200),
+  )
+  assert.ok(tight)
+  assert.ok(new TextEncoder().encode(tight!).length <= 460)
+
+  const strongInline = buildStrongReminder(
+    { tokens: 300_000, window: 1_000_000, ratio: 0.2 },
+    { inlineTargets: raw, actionableTokens: 120_000, earlierTurnsOnly: true },
+  )
+  assert.match(strongInline, /Up to 120,000 tokens of completed earlier turns/)
+  assert.match(strongInline, /pre-checked by the plugin/)
+  assert.match(strongInline, /<span-compaction-candidates>/)
+
+  const strongFollowUp = buildStrongReminder(
+    { tokens: 305_000, window: 1_000_000, ratio: 0.2 },
+    { inlineFollowUp: true },
+  )
+  assert.match(strongFollowUp, /already provided earlier in this reminder burst/)
+  assert.doesNotMatch(strongFollowUp, /<span-compaction-candidates>/)
+
+  const turnInline = buildTurnReminder(
+    { tokens: 220_000, window: 1_000_000, ratio: 0.2 },
+    { inlineTargets: raw, actionableTokens: 120_000, earlierTurnsOnly: true },
+  )
+  assert.match(turnInline, /Up to 120,000 tokens of completed earlier turns/)
+  assert.match(turnInline, /<span-compaction-candidates>/)
 })
 
 test('window rules validate all fields and reject duplicates or inverted thresholds', () => {
@@ -161,37 +257,47 @@ if (Engine !== null) {
   function engineStub() {
     const engine = Object.create(Engine.prototype)
     engine.ctx = { logger: { info: () => {} } }
-    engine.modelSummaries = new WeakMap()
     return engine
   }
 
-  await atest('summarize consumes a queued model summary without an LLM call', async () => {
+  await atest('compactRangeWithSummary binds a per-call summarize closure without shared state', async () => {
+    const { BasicCompactionEngine } = await import('@deepseek-ai/dsh-compaction-basic')
     const engine = engineStub()
     const agent = { session: { id: 's1' } }
-    engine.modelSummaries.set(agent, 'crystallized summary')
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const result = await (engine as any).summarize({ messages: [] }, agent, undefined)
-    assert.equal(result.summary[0].text, 'crystallized summary')
+    const original = BasicCompactionEngine.prototype.compactRegion
+    let captured: unknown
+    BasicCompactionEngine.prototype.compactRegion = async function (this: any, _start, _end, owner) {
+      assert.notEqual(this, engine)
+      assert.equal(Object.getPrototypeOf(this), engine)
+      assert.equal(Object.prototype.propertyIsEnumerable.call(this, 'summarize'), false)
+      captured = await this.summarize({ messages: [] }, owner, undefined)
+      return {} as never
+    }
+    try {
+      await engine.compactRangeWithSummary(1, 2, agent, 'crystallized summary')
+    } finally {
+      BasicCompactionEngine.prototype.compactRegion = original
+    }
+    const result = captured as { summary: Array<{ text: string }>; provider: string; model: string; llmStreamCall?: unknown }
+    assert.equal(result.summary[0]?.text, 'crystallized summary')
     assert.equal(result.provider, 'model')
+    assert.equal(result.model, 'model-authored')
     assert.equal(result.llmStreamCall, undefined)
-    // one-shot: consumed and cleared
-    assert.equal(engine.modelSummaries.has(agent), false)
+    assert.equal('modelSummaries' in engine, false)
   })
 
-  await atest('summarize falls back to the stock path when nothing is queued', async () => {
+  await atest('stock summarize path stays untouched without any queued model summary', async () => {
     const engine = engineStub()
     const agent = { session: { id: 's2' } }
     let threw = false
-    engine.modelSummaries.delete(agent)
     try {
       await (engine as any).summarize({ messages: [] }, agent, undefined)
     } catch {
-      // A bare stub has no real parent dependencies; the fallback is expected to
-      // throw here. What matters is that no phantom summary was returned.
+      // A bare stub has no real parent dependencies; the stock fallback is
+      // expected to throw here rather than returning any phantom summary.
       threw = true
     }
     assert.equal(threw, true)
-    assert.equal(engine.modelSummaries.has(agent), false)
   })
 }
 

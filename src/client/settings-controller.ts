@@ -31,6 +31,7 @@ export interface SpanSettings {
   nudgeEnabled?: boolean
   nudgeRatio?: number
   nudgeStrongRepeats?: number
+  nudgeInlineTargets?: boolean
   nudgeMinTokens?: number
   nudgeEverySteps?: number
   debugEnabled?: boolean

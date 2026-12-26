@@ -23,6 +23,7 @@ export const FIELDS = [
     { field: 'nudgeRatio', kind: 'number', label: 'ratio', hint: 'ratioHint' },
     { field: 'nudgeStrongRatio', kind: 'number', label: 'strongRatio', hint: 'strongRatioHint' },
     { field: 'nudgeStrongRepeats', kind: 'number', label: 'strongRepeats', hint: 'strongRepeatsHint' },
+    { field: 'nudgeInlineTargets', kind: 'switch', label: 'inlineTargets', hint: 'inlineTargetsHint' },
     { field: 'nudgeMinTokens', kind: 'number', label: 'minTokens', hint: 'minTokensHint' },
     { field: 'nudgeEverySteps', kind: 'number', label: 'everySteps', hint: 'everyStepsHint' },
     { field: 'approveCompact', kind: 'switch', label: 'approval', hint: 'approvalHint' },

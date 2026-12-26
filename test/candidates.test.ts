@@ -230,7 +230,6 @@ test('native transaction accepts a checkpoint-to-tail range with descending endp
     logger: { info: () => {} },
     waterfall: () => false,
   }
-  ;(engine as any).modelSummaries = new WeakMap()
   const result = await engine.compactRangeWithSummary(checkpoint, tail, { session } as any, 'summary')
   assert.deepEqual(result.shadowedSeqs, [checkpoint, tail])
 })

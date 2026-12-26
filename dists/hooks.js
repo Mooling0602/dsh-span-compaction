@@ -27,10 +27,11 @@ import { readLive } from "./live-config.js";
  */
 export function mountHooks(ctx, config) {
     const toolsEnabled = () => readLive(config.toolsEnabled) !== false;
-    const stopTools = registerCompressTools(ctx, toolsEnabled, () => ({
+    const candidateOptions = () => ({
         currentTurnCandidates: readLive(config.currentTurnCandidates) === true,
         currentTurnRetainSteps: readLive(config.currentTurnRetainSteps),
-    }));
+    });
+    const stopTools = registerCompressTools(ctx, toolsEnabled, candidateOptions);
     // A reminder without the tools would point the model at two tools it cannot
     // call, so hiding the tools pauses the reminder instead of leaving it to fire.
     const stopNudge = registerNudge(ctx, () => ({
@@ -39,10 +40,11 @@ export function mountHooks(ctx, config) {
         ratio: readLive(config.nudgeRatio),
         strongRatio: readLive(config.nudgeStrongRatio),
         strongRepeats: readLive(config.nudgeStrongRepeats),
+        inlineTargets: readLive(config.nudgeInlineTargets),
         minTokens: readLive(config.nudgeMinTokens),
         windowRules: readLive(config.nudgeWindowRules),
         everySteps: readLive(config.nudgeEverySteps),
-    }));
+    }), candidateOptions);
     return () => {
         stopNudge();
         stopTools();

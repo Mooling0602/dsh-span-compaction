@@ -158,12 +158,18 @@ test('live threshold respects tail retention only when it is enabled', () => {
 })
 
 test('strong reminder count has a bounded live Host schema', () => {
-  const parseConfig = Engine.Config as unknown as (input: object) => { nudgeStrongRepeats: { get(): number } }
+  const parseConfig = Engine.Config as unknown as (input: object) => {
+    nudgeStrongRepeats: { get(): number }
+    nudgeInlineTargets: { get(): boolean }
+  }
   assert.equal(parseConfig({}).nudgeStrongRepeats.get(), 3)
+  assert.equal(parseConfig({}).nudgeInlineTargets.get(), false)
+  assert.equal(parseConfig({ nudgeInlineTargets: true }).nudgeInlineTargets.get(), true)
   for (const value of [1, 3, 10]) assert.equal(parseConfig({ nudgeStrongRepeats: value }).nudgeStrongRepeats.get(), value)
   for (const value of [0, 11, 1.5]) assert.throws(() => parseConfig({ nudgeStrongRepeats: value }))
   const projected = new z(JSON.parse(JSON.stringify(volatileForm(Engine.Config as never)!.toJSON())))
   assert.equal(projected({}).nudgeStrongRepeats, 3)
+  assert.equal(projected({}).nudgeInlineTargets, false)
   assert.throws(() => projected({ nudgeStrongRepeats: 11 }))
 })
 

@@ -27,7 +27,7 @@ const MAX_RANGES = 5;
 /** Minimum priced tokens a span must cover before it is offered as a cut point. */
 const MIN_TARGET_TOKENS = 500;
 /** Smallest aggregated range worth offering on its own. */
-const MIN_RANGE_TOKENS = 5_000;
+export const MIN_RANGE_TOKENS = 5_000;
 // Early 0.2.2 candidates do not export the dedicated context error.
 const ToolContextUnavailableError = toolRuntime.ToolContextUnavailableError ?? Error;
 /** Schema of one offered span, shared by cut points and ranges. */
@@ -136,9 +136,64 @@ function previewNode(session, seq) {
     }
     const text = parts.join(' ').replace(/\s+/g, ' ').trim();
     if (text.length > 0)
-        return text.slice(0, PREVIEW_CHARS);
+        return Array.from(text).slice(0, PREVIEW_CHARS).join('');
     // Tool-bearing nodes often carry no text block; a role label still identifies them.
     return `⟨${message.role} message⟩`;
+}
+/**
+ * `user/message` source kinds that represent genuine conversational or task
+ * input worth considering as compaction candidates and safe to quote as
+ * reference previews. Runtime/system injections (`skill-catalog`, `ptc-mode`,
+ * `runtime-context`, `time-context`, `subagent-settled`, `compact-checkpoint`,
+ * `dsh-span-compaction`, etc.) are intentionally excluded.
+ */
+export const ACTIONABLE_USER_SOURCE_KINDS = new Set([
+    'user',
+    'agent-message',
+    'team-message',
+    'user-question-reply',
+    'schedule',
+    'goal',
+]);
+/**
+ * Whether a single surface node represents actionable conversational history
+ * (ordinary user/agent/team/question-reply/schedule/goal messages, assistant
+ * replies, or tool results) rather than an already-compressed checkpoint,
+ * plugin reminder, or runtime/system injection.
+ *
+ * Shared by reminder pre-checking and inline snapshot preview allowlisting so
+ * both paths apply the exact same source rules.
+ */
+export function isActionableCandidateNode(session, seq) {
+    const event = session.eventAt(seq);
+    if (event === undefined)
+        return false;
+    if (event.type === 'assistant/message' || event.type === 'tool/result')
+        return true;
+    if (event.type === 'user/message') {
+        const kind = event.data.source?.kind;
+        return kind === undefined || ACTIONABLE_USER_SOURCE_KINDS.has(kind);
+    }
+    return false;
+}
+/**
+ * Read a bounded preview for an inline reminder candidate.
+ *
+ * Reuses {@link isActionableCandidateNode} so only actionable conversational
+ * history already visible to the model may be quoted as reference data.
+ * Plugin reminders, checkpoints, runtime context and other source kinds are
+ * excluded rather than guessed from their text. Truncation counts Unicode code
+ * points via {@link previewNode}.
+ *
+ * @param session - session owning the candidate node.
+ * @param seq - surface seq to preview (range start, range end, or single node).
+ * @returns a bounded preview, or undefined when the node is not quotable.
+ */
+export function previewInlineTarget(session, seq) {
+    if (!isActionableCandidateNode(session, seq))
+        return undefined;
+    const preview = previewNode(session, seq);
+    return preview.length > 0 ? preview : undefined;
 }
 /**
  * Whether a cut immediately before `seq` is tool-pairing balanced.
