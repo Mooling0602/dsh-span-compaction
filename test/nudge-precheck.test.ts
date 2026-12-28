@@ -171,7 +171,7 @@ function precheckHost(opts: {
   }
 }
 
-test('evaluateActionableCandidates filters checkpoints, nudges and runtime/system injections', () => {
+test('evaluateActionableCandidates treats large checkpoints as recursive targets but ignores reminders and runtime injections', () => {
   const s = makeSurfaceSession([
     { seq: 0, type: 'system/message', tokens: 30_000 },
     { seq: 1, type: 'user/message', tokens: 518, source: { kind: 'compact-checkpoint' } },
@@ -184,7 +184,8 @@ test('evaluateActionableCandidates filters checkpoints, nudges and runtime/syste
     { seq: 8, type: 'user/message', tokens: 1_200, source: { kind: 'agent-message' } },
     { seq: 9, type: 'tool/result', tokens: 8_000 },
   ])
-  assert.equal(isActionableCandidateNode(s.session, 1 as unknown as SessionSeq), false)
+  assert.equal(isActionableCandidateNode(s.session, 1 as unknown as SessionSeq), true)
+  assert.equal(isActionableCandidateNode(s.session, 2 as unknown as SessionSeq), true)
   assert.equal(isActionableCandidateNode(s.session, 3 as unknown as SessionSeq), false)
   assert.equal(isActionableCandidateNode(s.session, 4 as unknown as SessionSeq), false)
   assert.equal(isActionableCandidateNode(s.session, 5 as unknown as SessionSeq), false)
@@ -193,10 +194,8 @@ test('evaluateActionableCandidates filters checkpoints, nudges and runtime/syste
   assert.equal(isActionableCandidateNode(s.session, 8 as unknown as SessionSeq), true)
   assert.equal(isActionableCandidateNode(s.session, 9 as unknown as SessionSeq), true)
 
-  const baseOffers: TargetsValue = {
+  const noiseOffers: TargetsValue = {
     targets: [
-      { start: 1 as unknown as SessionSeq, end: 1 as unknown as SessionSeq, tokens: 518, nodes: 1, preview: 'checkpoint' },
-      { start: 2 as unknown as SessionSeq, end: 2 as unknown as SessionSeq, tokens: 12_000, nodes: 1, preview: 'checkpoint' },
       { start: 3 as unknown as SessionSeq, end: 3 as unknown as SessionSeq, tokens: 6_000, nodes: 1, preview: 'nudge' },
       { start: 4 as unknown as SessionSeq, end: 4 as unknown as SessionSeq, tokens: 30_036, nodes: 1, preview: 'sdk' },
       { start: 5 as unknown as SessionSeq, end: 5 as unknown as SessionSeq, tokens: 5_419, nodes: 1, preview: 'skill catalog' },
@@ -205,37 +204,38 @@ test('evaluateActionableCandidates filters checkpoints, nudges and runtime/syste
     ranges: [],
     currentTurnTargets: [],
     currentTurnRanges: [],
+    candidates: [],
     totalTokens: 300_000,
     compactableTokens: 55_053,
     note: '',
   }
-  const noiseOnly = evaluateActionableCandidates(s.session, baseOffers)
+  const noiseOnly = evaluateActionableCandidates(s.session, noiseOffers)
   assert.equal(noiseOnly.actionable, false)
   assert.equal(noiseOnly.targets.length, 0)
 
-  const tinyTarget = evaluateActionableCandidates(s.session, {
-    ...baseOffers,
+  const tinyCheckpoint = evaluateActionableCandidates(s.session, {
+    ...noiseOffers,
     targets: [
-      ...baseOffers.targets,
-      { start: 7 as unknown as SessionSeq, end: 7 as unknown as SessionSeq, tokens: 1_500, nodes: 1, preview: 'small' },
+      { start: 1 as unknown as SessionSeq, end: 1 as unknown as SessionSeq, tokens: 518, nodes: 1, preview: 'small checkpoint' },
     ],
   })
-  assert.equal(tinyTarget.actionable, false)
-  assert.equal(tinyTarget.targets.length, 1)
+  assert.equal(tinyCheckpoint.actionable, false, 'a small checkpoint alone is below the interruption floor')
+  assert.equal(tinyCheckpoint.targets.length, 1)
 
-  const worthwhileTarget = evaluateActionableCandidates(s.session, {
-    ...baseOffers,
+  const largeCheckpoint = evaluateActionableCandidates(s.session, {
+    ...noiseOffers,
     targets: [
-      ...baseOffers.targets,
-      { start: 9 as unknown as SessionSeq, end: 9 as unknown as SessionSeq, tokens: 8_000, nodes: 1, preview: 'big tool output' },
+      { start: 2 as unknown as SessionSeq, end: 2 as unknown as SessionSeq, tokens: 12_000, nodes: 1, preview: 'large checkpoint' },
     ],
   })
-  assert.equal(worthwhileTarget.actionable, true)
-  assert.equal(worthwhileTarget.bestTokens, 8_000)
+  assert.equal(largeCheckpoint.actionable, true)
+  assert.equal(largeCheckpoint.targets.length, 1)
+  assert.equal(largeCheckpoint.bestTokens, 12_000)
 
-  // A multi-node range starting at a checkpoint still qualifies when it covers real history.
+  // A multi-node range starting at a checkpoint still qualifies; the range price
+  // is the gate until measured nodes attribute its tokens.
   const mixedRange = evaluateActionableCandidates(s.session, {
-    ...baseOffers,
+    ...noiseOffers,
     targets: [],
     ranges: [
       { start: 1 as unknown as SessionSeq, end: 9 as unknown as SessionSeq, tokens: 65_753, nodes: 9, preview: 'checkpoint' },
@@ -252,11 +252,60 @@ test('evaluateActionableCandidates filters checkpoints, nudges and runtime/syste
     currentTurnRanges: [
       { start: 7 as unknown as SessionSeq, end: 9 as unknown as SessionSeq, tokens: DEFAULT_NUDGE_MIN_CANDIDATE_TOKENS, nodes: 3, preview: 'turn work' },
     ],
+    candidates: [],
     totalTokens: 250_000,
     compactableTokens: 0,
     note: '',
   })
   assert.equal(currentTurnOnly.actionable, true)
+
+  // Earlier history wins the headline even when a current-turn span is larger.
+  const historicalPriority = evaluateActionableCandidates(s.session, {
+    targets: [],
+    ranges: [{ start: 1 as unknown as SessionSeq, end: 2 as unknown as SessionSeq, tokens: 12_050, nodes: 2, preview: 'old checkpoint and reply' }],
+    currentTurnTargets: [],
+    currentTurnRanges: [{ start: 7 as unknown as SessionSeq, end: 9 as unknown as SessionSeq, tokens: 100_000, nodes: 3, preview: 'recent work' }],
+    candidates: [],
+    totalTokens: 250_000,
+    compactableTokens: 12_050,
+    note: '',
+  })
+  assert.equal(historicalPriority.actionable, true)
+  assert.equal(historicalPriority.bestTokens, 12_050)
+  assert.equal(historicalPriority.earlierTurnsOnly, true)
+})
+
+test('a combined target total is not described as earlier turns only', () => {
+  const s = makeSurfaceSession([
+    { seq: 1, type: 'assistant/message', tokens: 3_000 },
+    { seq: 2, type: 'assistant/message', tokens: 2_000 },
+  ])
+  const [old, current] = s.measure().nodes.map(({ seq, tokens }) => ({
+    start: seq, end: seq, tokens, nodes: 1, preview: 'message',
+  }))
+  const result = evaluateActionableCandidates(s.session, {
+    targets: [old!], currentTurnTargets: [current!], ranges: [], currentTurnRanges: [],
+    candidates: [], totalTokens: 5_000, compactableTokens: 3_000, note: '',
+  })
+  assert.equal(result.actionable, true)
+  assert.equal(result.bestTokens, 5_000)
+  assert.equal(result.earlierTurnsOnly, false)
+})
+
+test('inline snapshots deduplicate before limiting and retain distinct current-turn offers', () => {
+  const old = { start: 1, end: 1, tokens: 8_000, nodes: 1, replacesCheckpoint: true }
+  const current = { start: 2, end: 2, tokens: 9_000, nodes: 1 }
+  const raw = inlineTargetPayload({
+    ranges: [old], targets: [old], currentTurnRanges: [current], currentTurnTargets: [current],
+    totalTokens: 17_000, compactableTokens: 8_000,
+  }, 2)
+  assert.ok(raw)
+  const { candidates } = JSON.parse(raw)
+  assert.equal(candidates.length, 2)
+  assert.equal(candidates[0].kind, 'range')
+  assert.equal(candidates[0].replacesCheckpoint, true)
+  assert.equal(candidates[1].kind, 'current-turn-range')
+  assert.equal(candidates[1].start, 2)
 })
 
 test('interval, turn and strong reminders are suppressed with zero candidates without consuming burst or guard', async () => {
@@ -307,6 +356,41 @@ test('strong reminder is suppressed when earlier history only holds a bare check
     const decision = await h.step(agent, 2, 1)
     assert.equal(decision.messages.length, 0)
     assert.equal(h.denied(agent), false)
+  } finally { h.dispose() }
+})
+
+test('precheck recognizes an oversized old checkpoint for recompression while a small one stays silent', async () => {
+  const h = precheckHost({ enforce: true, strongRepeats: 2, strongRatio: 0.25, inlineTargets: true })
+  const large = h.createAgent([
+    { seq: 0, type: 'system/message', tokens: 40_000 },
+    { seq: 1, type: 'user/message', tokens: 12_000, source: { kind: 'compact-checkpoint' }, text: 'Large old checkpoint' },
+    { seq: 2, type: 'turn/start', tokens: 0, onSurface: false },
+    { seq: 3, type: 'user/message', tokens: 250_000, source: { kind: 'user' }, text: 'Current request' },
+  ])
+  const small = h.createAgent([
+    { seq: 0, type: 'system/message', tokens: 40_000 },
+    { seq: 1, type: 'user/message', tokens: 518, source: { kind: 'compact-checkpoint' }, text: 'Small old checkpoint' },
+    { seq: 2, type: 'turn/start', tokens: 0, onSurface: false },
+    { seq: 3, type: 'user/message', tokens: 250_000, source: { kind: 'user' }, text: 'Current request' },
+  ])
+  try {
+    const decision = await h.step(large.agent, 2, 1)
+    assert.equal(decision.messages.length, 1)
+    const text = decision.messages[0].content[0].text
+    assert.match(text, /Up to 12,000 tokens of completed earlier turns/)
+    const match = text.match(/<span-compaction-candidates>([\s\S]*?)<\/span-compaction-candidates>/)
+    assert.ok(match, 'the old checkpoint must be offered as a recompression target')
+    const snapshot = JSON.parse(match![1]!)
+    assert.equal(snapshot.candidates[0].scope, 'earlier_turns')
+    assert.equal(snapshot.candidates[0].replacesCheckpoint, true)
+    assert.equal(snapshot.candidates[0].preview, 'Large old checkpoint')
+    assert.equal(h.denied(large.agent), true)
+
+    // A small checkpoint alone does not make earlier history actionable, so the
+    // reminder is skipped and no guard is armed.
+    const skipped = await h.step(small.agent, 2, 1)
+    assert.equal(skipped.messages.length, 0)
+    assert.equal(h.denied(small.agent), false)
   } finally { h.dispose() }
 })
 
@@ -402,12 +486,13 @@ test('inlineTargets injects snapshot on first strong reminder only, omits duplic
   ])
   try {
     // Step 1 (1st strong reminder in 2-repeat burst): includes inline candidate snapshot
-    // and counts only actionable tokens (80,000 + 120,000 = 200,000, excluding checkpoint & skill-catalog).
+    // and counts actionable tokens including the old checkpoint (600 + 80,000 + 120,000 = 200,600,
+    // excluding the skill-catalog injection).
     const first = await h.step(agent, 2, 1)
     assert.equal(first.messages.length, 1)
     assert.equal(first.messages[0].source.inlineTargets, true)
     const firstText = first.messages[0].content[0].text
-    assert.match(firstText, /Up to 200,000 tokens of completed earlier turns/)
+    assert.match(firstText, /Up to 200,600 tokens of completed earlier turns/)
     assert.match(firstText, /pre-checked by the plugin/)
     const match = firstText.match(/<span-compaction-candidates>([\s\S]*?)<\/span-compaction-candidates>/)
     assert.ok(match, 'first strong reminder must embed inline candidate JSON')
@@ -416,11 +501,12 @@ test('inlineTargets injects snapshot on first strong reminder only, omits duplic
     assert.equal(snapshot.candidates[0].scope, 'earlier_turns')
     assert.equal(snapshot.candidates[0].start, 1)
     assert.equal(snapshot.candidates[0].end, 4)
-    // Start node is a compact-checkpoint so startPreview is omitted by source allowlist,
-    // while end node is an assistant reply so endPreview is shown.
-    assert.equal('startPreview' in snapshot.candidates[0], false)
+    // A checkpoint is a valid recompression target, so its preview is quotable
+    // alongside the assistant reply at the end of the range.
+    assert.equal(snapshot.candidates[0].startPreview, 'Old checkpoint')
     assert.equal(snapshot.candidates[0].endPreview, 'Final summary of completed task 1')
-    // Bare checkpoint node 1 and skill-catalog node 2 must not appear as standalone target candidates.
+    assert.ok(snapshot.candidates[0].estimatedNetTokensSaved > 0)
+    // The small checkpoint (600 tokens) and skill-catalog node must not appear as standalone targets.
     assert.ok(snapshot.candidates.every((c: any) => !(c.kind === 'target' && (c.start === 1 || c.start === 2))))
 
     // Step 2 (2nd strong reminder in default 2-repeat burst): concise follow-up without duplicate JSON.
@@ -474,20 +560,21 @@ test('inlineTargets also covers turn-start reminders between ratio and strongRat
   } finally { h.dispose() }
 })
 
-test('evaluateActionableCandidates counts only actionable node tokens inside ranges when measuredNodes are provided', () => {
+test('evaluateActionableCandidates counts oversized checkpoint tokens inside ranges when measuredNodes are provided', () => {
   const s = makeSurfaceSession([
     { seq: 1, type: 'user/message', tokens: 12_000, source: { kind: 'compact-checkpoint' }, text: 'Large checkpoint' },
     { seq: 2, type: 'user/message', tokens: 50, source: { kind: 'user' }, text: 'tiny follow-up' },
     { seq: 3, type: 'tool/result', tokens: 6_000, text: 'substantial tool result' },
   ])
   const measured = s.measure().nodes
-  const checkpointDominated = evaluateActionableCandidates(
+  const checkpointRange = evaluateActionableCandidates(
     s.session,
     {
       targets: [],
       ranges: [{ start: 1 as unknown as SessionSeq, end: 2 as unknown as SessionSeq, tokens: 12_050, nodes: 2, preview: 'checkpoint' }],
       currentTurnTargets: [],
       currentTurnRanges: [],
+      candidates: [],
       totalTokens: 250_000,
       compactableTokens: 12_050,
       note: '',
@@ -495,9 +582,9 @@ test('evaluateActionableCandidates counts only actionable node tokens inside ran
     DEFAULT_NUDGE_MIN_CANDIDATE_TOKENS,
     measured,
   )
-  assert.equal(checkpointDominated.actionable, false)
-  assert.equal(checkpointDominated.ranges.length, 0)
-  assert.equal(checkpointDominated.bestTokens, 0)
+  assert.equal(checkpointRange.actionable, true)
+  assert.equal(checkpointRange.ranges.length, 1)
+  assert.equal(checkpointRange.bestTokens, 12_050)
 
   const mixedWithRealHistory = evaluateActionableCandidates(
     s.session,
@@ -506,6 +593,7 @@ test('evaluateActionableCandidates counts only actionable node tokens inside ran
       ranges: [{ start: 1 as unknown as SessionSeq, end: 3 as unknown as SessionSeq, tokens: 18_050, nodes: 3, preview: 'checkpoint' }],
       currentTurnTargets: [],
       currentTurnRanges: [],
+      candidates: [],
       totalTokens: 250_000,
       compactableTokens: 18_050,
       note: '',
@@ -515,7 +603,7 @@ test('evaluateActionableCandidates counts only actionable node tokens inside ran
   )
   assert.equal(mixedWithRealHistory.actionable, true)
   assert.equal(mixedWithRealHistory.ranges.length, 1)
-  assert.equal(mixedWithRealHistory.bestTokens, 6_050)
+  assert.equal(mixedWithRealHistory.bestTokens, 18_050)
   assert.equal(mixedWithRealHistory.earlierTurnsOnly, true)
 })
 
@@ -541,6 +629,7 @@ test('conversational DSH 0.4 user/message source kinds are allowed by both prech
     ranges: [],
     currentTurnTargets: [],
     currentTurnRanges: [],
+    candidates: [],
     totalTokens: 250_000,
     compactableTokens: 24_000,
     note: '',

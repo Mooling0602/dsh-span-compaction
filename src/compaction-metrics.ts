@@ -2,16 +2,88 @@ import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { TokenSurfaceNode } from '@deepseek-ai/dsh-token-meter'
 
+/**
+ * Expected summary cost used only to pre-rank candidates. A model-authored
+ * summary targets about one tenth of the replaced span, with a small framing
+ * floor. The actual cost is measured after a committed compaction.
+ */
+export const ESTIMATED_SUMMARY_RATIO = 0.1
+/** Smallest assumed framed checkpoint, in route-priced tokens. */
+export const MIN_ESTIMATED_CHECKPOINT_TOKENS = 200
+/** A checkpoint worth considering for recursive compaction. */
+export const MIN_CHECKPOINT_RECOMPACT_TOKENS = 5_000
+/** Reclaiming less than half of the replaced span suggests another pass. */
+export const LOW_SAVINGS_RATIO = 0.5
+
 /** Estimates use the captured pre-compaction route and post-compaction meter. */
 export interface CompactionMetrics {
   /** Fixed-heuristic shadow price reported by the compaction engine, not route pricing. */
   shadowedHeuristicTokens: number
   /** Route-priced sum of the replaced nodes in the pre-compaction snapshot. */
   replacedRouteTokens: number | undefined
+  /** Unique replacement still present on the surface, not the durable summary event. */
+  checkpointSeq: SessionSeq | undefined
   /** Meter price of this compaction's framed replacement user message. */
   checkpointTokens: number | undefined
   /** Replaced route price minus checkpoint price; may be negative. */
   netEstimatedTokensSaved: number | undefined
+}
+
+/** Candidate pre-pricing; never used as actual measured savings. */
+export interface EstimatedCheckpointCost {
+  estimatedCheckpointTokens: number
+  estimatedNetTokensSaved: number
+}
+
+/** Pre-estimate the framed checkpoint and net savings for one span. */
+export function estimateCheckpointCost(spanTokens: number): EstimatedCheckpointCost {
+  if (!Number.isFinite(spanTokens) || spanTokens <= 0) {
+    return { estimatedCheckpointTokens: 0, estimatedNetTokensSaved: 0 }
+  }
+  const estimatedCheckpointTokens = Math.min(
+    spanTokens,
+    Math.max(MIN_ESTIMATED_CHECKPOINT_TOKENS, Math.ceil(spanTokens * ESTIMATED_SUMMARY_RATIO)),
+  )
+  return {
+    estimatedCheckpointTokens,
+    estimatedNetTokensSaved: spanTokens - estimatedCheckpointTokens,
+  }
+}
+
+/** Self-check of one committed compaction's measured result. */
+export interface CompactionSelfCheck {
+  /** Share of the replaced route price reclaimed by the checkpoint. */
+  savingsRatio: number | undefined
+  /** True when little or no route-priced content was reclaimed. */
+  lowSavings: boolean
+  /** True when the resulting checkpoint is still worth recompressing. */
+  checkpointStillLarge: boolean
+  /** True when another compaction pass may reclaim more context. */
+  retrySuggested: boolean
+}
+
+/**
+ * Judge a committed compaction from its actual checkpoint price and net
+ * savings. A large resulting checkpoint is worth another pass even when the
+ * first pass saved a healthy share of a large span.
+ */
+export function assessCompactionMetrics(
+  metrics: Partial<Pick<CompactionMetrics, 'replacedRouteTokens' | 'checkpointTokens' | 'netEstimatedTokensSaved'>>,
+): CompactionSelfCheck {
+  const replaced = metrics.replacedRouteTokens
+  const net = metrics.netEstimatedTokensSaved
+  const checkpoint = metrics.checkpointTokens
+  const savingsRatio = replaced !== undefined && replaced > 0 && net !== undefined && Number.isFinite(net)
+    ? net / replaced
+    : undefined
+  const lowSavings = savingsRatio !== undefined && savingsRatio < LOW_SAVINGS_RATIO
+  const checkpointStillLarge = checkpoint !== undefined && checkpoint >= MIN_CHECKPOINT_RECOMPACT_TOKENS
+  return {
+    savingsRatio,
+    lowSavings,
+    checkpointStillLarge,
+    retrySuggested: lowSavings || checkpointStillLarge,
+  }
 }
 
 /**
@@ -62,6 +134,7 @@ export function measureCompaction(
   return {
     shadowedHeuristicTokens: result.shadowedTokenCount,
     replacedRouteTokens,
+    checkpointSeq: prices.length === 1 ? prices[0]!.seq : undefined,
     checkpointTokens,
     netEstimatedTokensSaved: replacedRouteTokens === undefined || checkpointTokens === undefined
       ? undefined : replacedRouteTokens - checkpointTokens,

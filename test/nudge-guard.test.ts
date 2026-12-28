@@ -404,17 +404,16 @@ test('a blocked unrelated call cannot deadlock even without a lookup', async () 
   } finally { h.dispose() }
 })
 
-test('lookup cools strong reminders until both interval and growth, or a new turn', async () => {
+test('lookup cools strong reminders for the step interval, then resumes on actual occupancy', async () => {
   const h = host(); const a = h.agent()
   try {
     await h.step(a, 1)
     h.result(a, 'compact_targets', candidates)
-    for (let step = 2; step <= 11; step++) {
+    for (let step = 2; step <= 10; step++) {
       const decision = await h.step(a, 1, step)
       assert.equal(decision.messages.length, 0)
     }
-    a.session.tokens = 816
-    assert.match((await h.step(a, 1, 12)).messages[0].content[0].text, /Context pressure is high/)
+    assert.match((await h.step(a, 1, 11)).messages[0].content[0].text, /Context pressure is high/)
     h.result(a, 'compact_targets', candidates)
     assert.match((await h.step(a, 2)).messages[0].content[0].text, /Context pressure is high/)
   } finally { h.dispose() }
@@ -439,6 +438,7 @@ for (const outcome of ['success', 'failure', 'rejected'] as const) {
     try {
       await h.step(a, 1)
       if (outcome === 'rejected') h.reject(a)
+      if (outcome === 'success') a.session.tokens = 300
       h.result(a, 'compact', outcome === 'success' ? { ok: true } : undefined, outcome === 'failure')
       assert.equal((await h.step(a, 1, 2)).messages.length, 0)
       assert.equal(h.denied(a), false)
@@ -446,6 +446,17 @@ for (const outcome of ['success', 'failure', 'rejected'] as const) {
     } finally { h.dispose() }
   })
 }
+
+test('successful compaction rechecks actual cost and starts a fresh burst when still high', async () => {
+  const h = host(true, 1); const a = h.agent()
+  try {
+    assert.equal((await h.step(a, 1)).messages.length, 1)
+    h.result(a, 'compact', { ok: true })
+    const decision = await h.step(a, 1, 2)
+    assert.equal(decision.messages.length, 1)
+    assert.match(decision.messages[0].content[0].text, /Context pressure is high/)
+  } finally { h.dispose() }
+})
 
 test('successful compaction cools from the new reduced pressure', async () => {
   const h = host(); const a = h.agent()
@@ -475,13 +486,12 @@ for (const order of ['lookup-first', 'compact-first'] as const) {
         assert.equal((await h.step(a, 1, step)).messages.length, 0)
         assert.equal(h.denied(a), false, 'settled guard cannot deadlock')
       }
-      assert.equal((await h.step(a, 1, 11)).messages.length, 1, 'growth is relative to 300, not stale 800')
+      assert.equal((await h.step(a, 1, 11)).messages.length, 1, 'the post-compaction reading remains authoritative')
       await h.step(a, 1, 12)
       h.result(a, 'compact_targets', candidates)
       a.session.tokens = 407
-      for (let step = 13; step <= 22; step++) assert.equal((await h.step(a, 1, step)).messages.length, 0)
-      a.session.tokens = 408
-      assert.equal((await h.step(a, 1, 23)).messages.length, 1, 'later lookup uses its own 400-token reading')
+      for (let step = 13; step <= 21; step++) assert.equal((await h.step(a, 1, step)).messages.length, 0)
+      assert.equal((await h.step(a, 1, 22)).messages.length, 1, 'later lookup uses its own 400-token reading')
     } finally { h.dispose() }
   })
 }
@@ -663,7 +673,7 @@ test('refusal interrupts the burst but preserves later interval reminders withou
   } finally { h.dispose() }
 })
 
-test('pressure below the strong threshold stops the burst and follows ordinary cooldown', async () => {
+test('pressure below the strong threshold stops the burst; the interval then follows actual occupancy', async () => {
   const h = host(true, 3); const a = h.agent()
   try {
     await h.step(a, 1)
@@ -671,11 +681,9 @@ test('pressure below the strong threshold stops the burst and follows ordinary c
     assert.equal((await h.step(a, 1, 2)).messages.length, 0)
     a.session.tokens = 400
     for (let step = 3; step < 11; step++) assert.equal((await h.step(a, 1, step)).messages.length, 0)
-    // Growth is measured from the previous reminder; falling pressure alone
-    // does not satisfy the ordinary interval's growth requirement.
-    assert.equal((await h.step(a, 1, 11)).messages.length, 0)
-    a.session.tokens = 900
-    assert.match((await h.step(a, 1, 12)).messages[0].content[0].text, /Context pressure is high/)
+    // Actual occupancy above the interval threshold resumes after the step
+    // interval; no new content is required.
+    assert.match((await h.step(a, 1, 11)).messages[0].content[0].text, /Context pressure:/)
   } finally { h.dispose() }
 })
 

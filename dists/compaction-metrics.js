@@ -1,4 +1,48 @@
 /**
+ * Expected summary cost used only to pre-rank candidates. A model-authored
+ * summary targets about one tenth of the replaced span, with a small framing
+ * floor. The actual cost is measured after a committed compaction.
+ */
+export const ESTIMATED_SUMMARY_RATIO = 0.1;
+/** Smallest assumed framed checkpoint, in route-priced tokens. */
+export const MIN_ESTIMATED_CHECKPOINT_TOKENS = 200;
+/** A checkpoint worth considering for recursive compaction. */
+export const MIN_CHECKPOINT_RECOMPACT_TOKENS = 5_000;
+/** Reclaiming less than half of the replaced span suggests another pass. */
+export const LOW_SAVINGS_RATIO = 0.5;
+/** Pre-estimate the framed checkpoint and net savings for one span. */
+export function estimateCheckpointCost(spanTokens) {
+    if (!Number.isFinite(spanTokens) || spanTokens <= 0) {
+        return { estimatedCheckpointTokens: 0, estimatedNetTokensSaved: 0 };
+    }
+    const estimatedCheckpointTokens = Math.min(spanTokens, Math.max(MIN_ESTIMATED_CHECKPOINT_TOKENS, Math.ceil(spanTokens * ESTIMATED_SUMMARY_RATIO)));
+    return {
+        estimatedCheckpointTokens,
+        estimatedNetTokensSaved: spanTokens - estimatedCheckpointTokens,
+    };
+}
+/**
+ * Judge a committed compaction from its actual checkpoint price and net
+ * savings. A large resulting checkpoint is worth another pass even when the
+ * first pass saved a healthy share of a large span.
+ */
+export function assessCompactionMetrics(metrics) {
+    const replaced = metrics.replacedRouteTokens;
+    const net = metrics.netEstimatedTokensSaved;
+    const checkpoint = metrics.checkpointTokens;
+    const savingsRatio = replaced !== undefined && replaced > 0 && net !== undefined && Number.isFinite(net)
+        ? net / replaced
+        : undefined;
+    const lowSavings = savingsRatio !== undefined && savingsRatio < LOW_SAVINGS_RATIO;
+    const checkpointStillLarge = checkpoint !== undefined && checkpoint >= MIN_CHECKPOINT_RECOMPACT_TOKENS;
+    return {
+        savingsRatio,
+        lowSavings,
+        checkpointStillLarge,
+        retrySuggested: lowSavings || checkpointStillLarge,
+    };
+}
+/**
  * Attribute prices to a committed compaction without relying on seq ordering.
  * Capture `before` immediately before calling the engine. `after` and `session`
  * must be from the same session after the operation. A missing,
@@ -41,6 +85,7 @@ export function measureCompaction(before, result, after, session) {
     return {
         shadowedHeuristicTokens: result.shadowedTokenCount,
         replacedRouteTokens,
+        checkpointSeq: prices.length === 1 ? prices[0].seq : undefined,
         checkpointTokens,
         netEstimatedTokensSaved: replacedRouteTokens === undefined || checkpointTokens === undefined
             ? undefined : replacedRouteTokens - checkpointTokens,

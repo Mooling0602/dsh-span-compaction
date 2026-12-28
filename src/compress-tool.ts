@@ -23,7 +23,12 @@ import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
 import * as toolRuntime from '@deepseek-ai/dsh-tools'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { SpanCompactionEngine } from './engine.ts'
-import { measureCompaction } from './compaction-metrics.ts'
+import {
+  assessCompactionMetrics,
+  estimateCheckpointCost,
+  measureCompaction,
+  MIN_CHECKPOINT_RECOMPACT_TOKENS,
+} from './compaction-metrics.ts'
 
 /** Maximum characters of a node's text preview shown to the model. */
 const PREVIEW_CHARS = 160
@@ -31,6 +36,8 @@ const PREVIEW_CHARS = 160
 const MAX_TARGETS = 40
 /** Maximum number of aggregated ranges returned in one call. */
 const MAX_RANGES = 5
+/** Maximum number of globally ranked candidates returned in one call. */
+const MAX_CANDIDATES = 10
 /** Minimum priced tokens a span must cover before it is offered as a cut point. */
 const MIN_TARGET_TOKENS = 500
 /** Smallest aggregated range worth offering on its own. */
@@ -45,6 +52,35 @@ export interface TargetSpan {
   tokens: number
   nodes: number
   preview: string
+  /** Pre-estimated framed checkpoint price, based on an assumed summary budget. */
+  estimatedCheckpointTokens?: number
+  /** Pre-estimated route tokens saved after that assumed checkpoint. */
+  estimatedNetTokensSaved?: number
+  /** True when the span consists only of old checkpoints that can be recompressed. */
+  replacesCheckpoint?: boolean
+}
+
+/** Kind of one span in the globally ranked candidate shortlist. */
+export type CandidateKind = 'range' | 'target' | 'current-turn-range' | 'current-turn-target'
+
+/** Explicit turn-boundary provenance of a ranked candidate. */
+export type CandidateScope = 'earlier_turns' | 'current_turn'
+
+/** One candidate in the globally ranked shortlist. */
+export interface CandidateSpan extends TargetSpan {
+  kind: CandidateKind
+  scope: CandidateScope
+}
+
+/** Keep the highest-ranked offer for each surface interval before applying limits. */
+export function uniqueSpanFilter() {
+  const seen = new Set<string>()
+  return (scope: CandidateScope, span: { start: number; end: number }): boolean => {
+    const key = `${scope}:${span.start}:${span.end}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  }
 }
 
 /** Result value of `compact_targets`. */
@@ -55,6 +91,8 @@ export interface TargetsValue {
   ranges: TargetSpan[]
   currentTurnTargets: TargetSpan[]
   currentTurnRanges: TargetSpan[]
+  /** All offered spans ranked by estimated net route tokens saved. */
+  candidates: CandidateSpan[]
   totalTokens: number
   compactableTokens: number
   note: string
@@ -70,6 +108,20 @@ const spanSchema = {
     tokens: { type: 'number', required: true },
     nodes: { type: 'number', required: true },
     preview: { type: 'string', required: true },
+    estimatedCheckpointTokens: { type: 'number' },
+    estimatedNetTokensSaved: { type: 'number' },
+    replacesCheckpoint: { type: 'boolean' },
+  },
+} as const
+
+/** Schema of one globally ranked candidate. */
+const candidateSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ...spanSchema.properties,
+    kind: { type: 'string', required: true },
+    scope: { type: 'string', required: true },
   },
 } as const
 
@@ -82,6 +134,7 @@ const targetsOutput = {
       ranges: { type: 'array', items: spanSchema, required: true },
       currentTurnTargets: { type: 'array', items: spanSchema, required: true },
       currentTurnRanges: { type: 'array', items: spanSchema, required: true },
+      candidates: { type: 'array', items: candidateSchema, required: true },
       totalTokens: { type: 'number', required: true },
       compactableTokens: { type: 'number', required: true },
       note: { type: 'string', required: true },
@@ -101,8 +154,12 @@ const compactOutput = {
       shadowedNodes: { type: 'number', required: true },
       shadowedTokens: { type: 'number', required: true },
       replacedRouteTokens: { type: 'number' },
+      checkpointSeq: { type: 'number' },
       checkpointTokens: { type: 'number' },
       netEstimatedTokensSaved: { type: 'number' },
+      savingsRatio: { type: 'number' },
+      checkpointStillLarge: { type: 'boolean' },
+      retrySuggested: { type: 'boolean' },
       message: { type: 'string', required: true },
     },
   } as const,
@@ -186,10 +243,20 @@ export const ACTIONABLE_USER_SOURCE_KINDS: ReadonlySet<string> = new Set([
 ])
 
 /**
- * Whether a single surface node represents actionable conversational history
- * (ordinary user/agent/team/question-reply/schedule/goal messages, assistant
- * replies, or tool results) rather than an already-compressed checkpoint,
- * plugin reminder, or runtime/system injection.
+ * Whether a surface node is a compaction checkpoint, i.e. a summary that may
+ * itself still be worth recompressing.
+ */
+export function isCompactionCheckpointNode(session: Session, seq: SessionSeq): boolean {
+  const event = session.eventAt(seq)
+  return event?.type === 'user/message' && event.data.source?.kind === 'compact-checkpoint'
+}
+
+/**
+ * Whether a single surface node represents conversational history the model
+ * may compact: ordinary user/agent/team/question-reply/schedule/goal messages,
+ * assistant replies, tool results, or an old compaction checkpoint. Checkpoints
+ * are eligible for recursive compaction because a summary is not guaranteed to
+ * stay small. Plugin reminders and runtime/system injections remain excluded.
  *
  * Shared by reminder pre-checking and inline snapshot preview allowlisting so
  * both paths apply the exact same source rules.
@@ -200,7 +267,7 @@ export function isActionableCandidateNode(session: Session, seq: SessionSeq): bo
   if (event.type === 'assistant/message' || event.type === 'tool/result') return true
   if (event.type === 'user/message') {
     const kind = event.data.source?.kind as string | undefined
-    return kind === undefined || ACTIONABLE_USER_SOURCE_KINDS.has(kind)
+    return kind === undefined || ACTIONABLE_USER_SOURCE_KINDS.has(kind) || kind === 'compact-checkpoint'
   }
   return false
 }
@@ -208,9 +275,10 @@ export function isActionableCandidateNode(session: Session, seq: SessionSeq): bo
 /**
  * Read a bounded preview for an inline reminder candidate.
  *
- * Reuses {@link isActionableCandidateNode} so only actionable conversational
- * history already visible to the model may be quoted as reference data.
- * Plugin reminders, checkpoints, runtime context and other source kinds are
+ * Reuses {@link isActionableCandidateNode} so only conversational history
+ * already visible to the model may be quoted as reference data. Large old
+ * checkpoints are included because they are valid recursive-compaction
+ * targets. Plugin reminders, runtime context and other source kinds are
  * excluded rather than guessed from their text. Truncation counts Unicode code
  * points via {@link previewNode}.
  *
@@ -371,6 +439,9 @@ export interface CandidateOptions {
  * Build priced, structurally balanced span offers for one session.
  * Earlier history gets at most one range and single-node targets; optional
  * current-turn candidates cover eligible earlier completed steps separately.
+ * Oversized old checkpoints are offered for recursive compaction. `candidates`
+ * ranks all offered spans by estimated net route tokens saved; those estimates
+ * are not guarantees, and actual savings are measured after a commit.
  * These offers are not exhaustive or a guarantee of semantic safety.
  * @param ctx - plugin context supplying the token meter.
  * @param session - session whose surface is inspected.
@@ -419,18 +490,34 @@ export function buildTargets(ctx: Context, session: Session, options: CandidateO
     if (safeBalancedAfter(session, node.seq)) canEnd[index] = 1
   }
 
+  const withEstimates = (span: TargetSpan, replacesCheckpoint: boolean): TargetSpan => ({
+    ...span,
+    ...estimateCheckpointCost(span.tokens),
+    ...(replacesCheckpoint ? { replacesCheckpoint: true } : {}),
+  })
+
+  const isCheckpointSpan = (from: number, to: number): boolean => {
+    for (let index = from; index <= to; index += 1) {
+      if (!isCompactionCheckpointNode(session, nodes[index]!.seq)) return false
+    }
+    return true
+  }
+
   const makeTargets = (starts: number[], ends: Uint8Array): TargetSpan[] => starts
-    .filter(index => ends[index] === 1 && nodes[index]!.tokens >= MIN_TARGET_TOKENS)
+    .filter(index => ends[index] === 1
+      && nodes[index]!.tokens >= MIN_TARGET_TOKENS
+      && (!isCompactionCheckpointNode(session, nodes[index]!.seq)
+        || nodes[index]!.tokens >= MIN_CHECKPOINT_RECOMPACT_TOKENS))
     .sort((left, right) => nodes[right]!.tokens - nodes[left]!.tokens)
     .slice(0, MAX_TARGETS)
     .sort((left, right) => left - right)
-    .map(index => ({
+    .map(index => withEstimates({
       start: nodes[index]!.seq,
       end: nodes[index]!.seq,
       tokens: nodes[index]!.tokens,
       nodes: 1,
       preview: previewNode(session, nodes[index]!.seq),
-    }))
+    }, isCompactionCheckpointNode(session, nodes[index]!.seq)))
 
   const makeRanges = (starts: number[], ends: Uint8Array, last: number, tokens: number): TargetSpan[] => planRangeBlocks(
     nodes,
@@ -440,13 +527,13 @@ export function buildTargets(ctx: Context, session: Session, options: CandidateO
     tokens,
     (from, to) => spanTokens(prefix, from, to),
     1,
-  ).filter(block => spanTokens(prefix, block.from, block.to) >= MIN_RANGE_TOKENS).map(block => ({
+  ).filter(block => spanTokens(prefix, block.from, block.to) >= MIN_RANGE_TOKENS).map(block => withEstimates({
     start: nodes[block.from]!.seq,
     end: nodes[block.to]!.seq,
     tokens: spanTokens(prefix, block.from, block.to),
     nodes: block.to - block.from + 1,
     preview: previewNode(session, nodes[block.from]!.seq),
-  }))
+  }, isCheckpointSpan(block.from, block.to)))
 
   const targets = makeTargets(canStart, canEnd)
   const ranges = makeRanges(canStart, canEnd, finished - 1, compactableTokens)
@@ -481,8 +568,9 @@ export function buildTargets(ctx: Context, session: Session, options: CandidateO
         const step = closedSteps[low - 1]
         return step !== undefined && seq < step.end && step.end < cutoff
       }
-      // Only assistant messages, tool results and this plugin's tagged nudges are
-      // eligible. Instructions and unknown message kinds split blocks.
+      // Only assistant messages, tool results, this plugin's tagged nudges and
+      // old checkpoints are eligible. Instructions and unknown message kinds
+      // split blocks.
       // Require a known first step and a known recent-step cutoff, otherwise fail closed.
       let starts: number[] = []
       const ends = new Uint8Array(nodes.length)
@@ -503,6 +591,7 @@ export function buildTargets(ctx: Context, session: Session, options: CandidateO
         const source = event?.type === 'user/message' ? event.data.source : undefined
         const ownNudge = source?.kind === 'dsh-span-compaction' && 'form' in source && source.form === 'nudge'
         const eligible = event?.type === 'assistant/message' || event?.type === 'tool/result' || ownNudge
+          || isCompactionCheckpointNode(session, node.seq)
         if (seq >= cutoff || !inClosedStep(seq) || !eligible) {
           flush()
           continue
@@ -524,14 +613,31 @@ export function buildTargets(ctx: Context, session: Session, options: CandidateO
     .slice(0, limit)
     .sort((a, b) => positions.get(a.start)! - positions.get(b.start)!)
 
+  const limitedTurnTargets = largestInSurfaceOrder(currentTurnTargets, MAX_TARGETS)
+  const limitedTurnRanges = largestInSurfaceOrder(currentTurnRanges, MAX_RANGES)
+  const firstOffer = uniqueSpanFilter()
+  const candidates: CandidateSpan[] = [
+    ...ranges.map(span => ({ ...span, kind: 'range' as const, scope: 'earlier_turns' as const })),
+    ...targets.map(span => ({ ...span, kind: 'target' as const, scope: 'earlier_turns' as const })),
+    ...limitedTurnRanges.map(span => ({ ...span, kind: 'current-turn-range' as const, scope: 'current_turn' as const })),
+    ...limitedTurnTargets.map(span => ({ ...span, kind: 'current-turn-target' as const, scope: 'current_turn' as const })),
+  ]
+    .sort((left, right) => (left.scope === right.scope ? 0 : left.scope === 'earlier_turns' ? -1 : 1)
+      || (right.estimatedNetTokensSaved ?? 0) - (left.estimatedNetTokensSaved ?? 0)
+      || right.tokens - left.tokens
+      || positions.get(left.start)! - positions.get(right.start)!)
+    .filter(span => firstOffer(span.scope, span))
+    .slice(0, MAX_CANDIDATES)
+
   return {
     targets,
     ranges,
-    currentTurnTargets: largestInSurfaceOrder(currentTurnTargets, MAX_TARGETS),
-    currentTurnRanges: largestInSurfaceOrder(currentTurnRanges, MAX_RANGES),
+    currentTurnTargets: limitedTurnTargets,
+    currentTurnRanges: limitedTurnRanges,
+    candidates,
     totalTokens: measurement.totalTokens,
     compactableTokens,
-    note: 'ranges and targets are earlier history; currentTurnRanges and currentTurnTargets are separate opt-in, structurally balanced earlier current-turn candidates. Structural balance does not imply semantic safety: the model must exclude the current request, unfinished work, unanswered questions, pending approvals and anything still needed verbatim. Endpoints identify surface positions, not numeric seq intervals. Candidates are not exhaustive.',
+    note: 'candidates puts earlier history first, then ranks within each scope by estimatedNetTokensSaved, an estimate based on an assumed summary budget, not a guarantee; actual savings are measured after compact. ranges and targets are earlier history; currentTurnRanges and currentTurnTargets are separate opt-in, structurally balanced earlier current-turn candidates. A large old checkpoint (replacesCheckpoint) is a valid recursive-compaction target and is not skipped by default. Structural balance does not imply semantic safety: the model must exclude the current request, unfinished work, unanswered questions, pending approvals and anything still needed verbatim. Endpoints identify surface positions, not numeric seq intervals. Candidates are not exhaustive.',
   }
 }
 
@@ -548,7 +654,8 @@ export function registerCompressTools(ctx: Context, enabled: () => boolean = () 
     description: [
       'List candidate spans for model-driven compaction, plus what this conversation actually costs.',
       'Proactive policy: compact as soon as a coherent block of work is finished and will not be needed verbatim — after a task, a review round or a debugging session, and before starting a new phase. Do not wait for the user to ask and do not wait for context pressure; raw history is paid for on every later request.',
-      '`ranges` and `targets` offer earlier history; `currentTurnRanges` and `currentTurnTargets` separately offer opt-in earlier current-turn spans. These are structurally balanced only, not necessarily semantically safe. The model must evaluate every candidate. Endpoints are surface positions, not numerical seq intervals. Neither list is exhaustive.',
+      '`candidates` puts earlier-history spans first, then ranks within each scope by estimatedNetTokensSaved: gross tokens minus an assumed framed checkpoint price. It also includes opt-in current-turn spans, ranked after earlier history; `ranges`, `targets`, `currentTurnRanges`, and `currentTurnTargets` expose the same offers by category. Estimated savings are not guarantees. Old checkpoints are eligible: `replacesCheckpoint` marks a large checkpoint that can be recompressed, so do not skip it merely because it is already a summary.',
+      'All offers are structurally balanced only, not necessarily semantically safe. The model must evaluate every candidate. Endpoints are surface positions, not numerical seq intervals. The lists are not exhaustive.',
       'compactableTokens is the priced total of earlier history, not an estimate of semantic safety. A healthy session keeps totalTokens near 10% of the model window.',
       'Never include in a range: the current user request, unfinished work, unanswered user questions, pending approvals, or anything still needed verbatim.',
     ].join(' '),
@@ -568,9 +675,10 @@ export function registerCompressTools(ctx: Context, enabled: () => boolean = () 
     description: [
       'Replace one conversation range with a durable technical summary you write yourself; no auxiliary summarization request is sent and the range is never replayed to the model.',
       'Use it proactively at every milestone: when a block of work is done (task complete, review finished, debugging closed) and its details will not be needed verbatim, fold it now. Do not wait for the user to ask and do not wait for a reminder.',
-      'Choose the range to maximise net reduction: prefer one large, contiguous, completed block over many small nodes. Compare the estimated route price of replaced content against the framed checkpoint; shadowedTokens is a separate heuristic estimate, not net savings.',
+      'Choose the range to maximise net reduction: prefer one large, contiguous, completed block over many small nodes, and use `compact_targets` candidates, which put earlier history first and rank each scope by estimatedNetTokensSaved. Old checkpoints are not automatically compact: a large checkpoint (replacesCheckpoint) is a valid recursive-compaction target. shadowedTokens is a separate heuristic estimate, not net savings.',
       'start and end must be surface seqs that do not split a tool call/result pair; an unbalanced pair fails the call — read the error and adjust the edge.',
-      'Keep out of the range: the current user request, unfinished work, unanswered user questions, pending approvals, or anything still needed verbatim — carry needed context in the summary instead. Earlier completed stages of the current turn may be considered. Checkpoints and re-injected system reminders are already compressed, so skipping them costs little.',
+      'Keep out of the range: the current user request, unfinished work, unanswered user questions, pending approvals, or anything still needed verbatim — carry needed context in the summary instead. Earlier completed stages of the current turn may be considered. Injected reminders are cheap to skip; old checkpoints are different because a summary can still be large, so check its token count and recompress a bulky checkpoint rather than assuming it is already small.',
+      'After the commit, the result reports actual checkpointTokens and netEstimatedTokensSaved and sets retrySuggested when the checkpoint is still large or the saving is low; for a shorter follow-up, use checkpointSeq as both start and end, not the replaced endpoints.',
       'Compaction is expected, not optional: a long session stays affordable only while finished work keeps being folded into summaries, and the checkpoint card preserves what a later turn needs.',
     ].join(' '),
     parameters: {
@@ -587,7 +695,7 @@ export function registerCompressTools(ctx: Context, enabled: () => boolean = () 
       summary: {
         type: 'string',
         required: true,
-        description: 'The technical summary that replaces the range: objectives, decisions and why, constraints, progress, files and paths touched, verification results, and open work. Read like a handoff brief for someone continuing this task. Keep it far shorter than the range and leave out anything the session or the files still carry.',
+        description: 'The technical summary that replaces the range: objectives, decisions and why, constraints, progress, files and paths touched, verification results, and open work. Read like a handoff brief for someone continuing this task. Keep it far shorter than the range — aim for well under a tenth of the replaced tokens — and leave out anything the session or the files still carry. A large old checkpoint can be compacted again with a shorter summary.',
       },
       topic: {
         type: 'string',
@@ -617,6 +725,23 @@ export function registerCompressTools(ctx: Context, enabled: () => boolean = () 
             metrics = measureCompaction(before, result, ctx.tokenMeter.measure(agent.session).nodes, agent.session)
           } catch { /* compaction already committed; omit unavailable estimates */ }
         }
+        const selfCheck = metrics === undefined ? undefined : assessCompactionMetrics(metrics)
+        const selfCheckNotes: string[] = []
+        if (selfCheck?.lowSavings === true && metrics?.netEstimatedTokensSaved !== undefined
+          && metrics.replacedRouteTokens !== undefined) {
+          const reclaimed = Math.max(0, Math.round((selfCheck.savingsRatio ?? 0) * 100))
+          selfCheckNotes.push(
+            `Self-check: the new checkpoint reclaims only ${reclaimed}% of the replaced route price (net estimated saving ${metrics.netEstimatedTokensSaved} tokens). Retry with a significantly shorter summary on the new checkpoint if that benefit is too low.`,
+          )
+        }
+        if (selfCheck?.checkpointStillLarge === true && metrics?.checkpointTokens !== undefined) {
+          selfCheckNotes.push(
+            `Self-check: the framed checkpoint is still ${metrics.checkpointTokens} tokens. If context pressure remains high, compact that checkpoint again with a shorter summary instead of assuming a checkpoint is already compact.`,
+          )
+        }
+        if (selfCheck?.retrySuggested && metrics?.checkpointSeq !== undefined) {
+          selfCheckNotes.push(`To retry on the new checkpoint, use start=${metrics.checkpointSeq} and end=${metrics.checkpointSeq}.`)
+        }
         return {
           ok: true,
           start,
@@ -624,9 +749,18 @@ export function registerCompressTools(ctx: Context, enabled: () => boolean = () 
           shadowedNodes: result.shadowedSeqs.length,
           shadowedTokens: result.shadowedTokenCount,
           ...(metrics?.replacedRouteTokens === undefined ? {} : { replacedRouteTokens: metrics.replacedRouteTokens }),
+          ...(metrics?.checkpointSeq === undefined ? {} : { checkpointSeq: metrics.checkpointSeq }),
           ...(metrics?.checkpointTokens === undefined ? {} : { checkpointTokens: metrics.checkpointTokens }),
           ...(metrics?.netEstimatedTokensSaved === undefined ? {} : { netEstimatedTokensSaved: metrics.netEstimatedTokensSaved }),
-          message: `Compacted surface positions ${start} to ${end}. shadowedTokens is a gross fixed-heuristic estimate, not route price or net savings. Route and checkpoint estimates are included only when attributable; their difference is not necessarily the change in total request price.`,
+          ...(selfCheck?.savingsRatio === undefined ? {} : { savingsRatio: selfCheck.savingsRatio }),
+          ...(selfCheck === undefined ? {} : {
+            checkpointStillLarge: selfCheck.checkpointStillLarge,
+            retrySuggested: selfCheck.retrySuggested,
+          }),
+          message: [
+            `Compacted surface positions ${start} to ${end}. shadowedTokens is a gross fixed-heuristic estimate, not route price or net savings. Route and checkpoint estimates are included only when attributable; their difference is not necessarily the change in total request price.`,
+            ...selfCheckNotes,
+          ].join(' '),
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)

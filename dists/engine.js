@@ -140,8 +140,8 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
             .description('Consecutive strong reminders (integer 1–10, default 3), including the first reminder; after reminders on consecutive steps, the strong cadence enters cooldown. Setting 2 is recommended when nudgeInlineTargets is enabled.')
             .i18n({ zh: '连续强提醒总次数（1–10 的整数，默认 3），首条计入总次数；连续步骤提醒达到次数后进入冷却。开启 nudgeInlineTargets 时建议设为 2。' }).volatile(),
         nudgeInlineTargets: z.boolean().default(false)
-            .description('Include a bounded locally computed snapshot of up to 5 actionable candidates (with explicit turn scope and bounded start/end previews) on turn-start reminders and the first strong reminder of each burst. Structural boundaries are pre-checked by the plugin, not a guarantee of semantic safety; compact_targets remains available.')
-            .i18n({ zh: '在新轮首步提醒与每轮连续强提醒的第 1 次中附带本地计算的至多 5 条可行动候选快照（含轮次归属与有界首尾预览）。结构边界已由插件初步校验，不代表语义安全；compact_targets 仍可使用。' }).volatile(),
+            .description('Include a bounded locally computed snapshot of up to 5 actionable candidates on turn-start reminders and the first strong reminder of each burst. Earlier turns come first and each scope is ranked by estimated net savings; previews include large old checkpoints that can be recompressed. Structural boundaries are pre-checked by the plugin, not a guarantee of semantic safety; compact_targets remains available.')
+            .i18n({ zh: '在新轮首步提醒与每轮连续强提醒的第 1 次中附带本地计算的至多 5 条可行动候选快照。更早轮次优先，每个范围内按预计净节省排序；预览包含可再次压缩的较大旧检查点。结构边界已由插件初步校验，不代表语义安全；compact_targets 仍可使用。' }).volatile(),
         nudgeMinTokens: z.number().step(1).min(0).default(DEFAULT_NUDGE_MIN_TOKENS)
             .description('Minimum tokens for a reminder. With an unknown window, twice this count is required.')
             .i18n({ zh: '提醒最低 token 数；模型窗口未知时，需达到该数值的两倍。' }).volatile(),
@@ -149,8 +149,8 @@ export default class SpanCompactionEngine extends BasicCompactionEngine {
             .description('Reminder rules match within 10% of the rule window value. The smallest absolute difference wins; ties favor the larger rule value. No match or unknown window uses global settings.')
             .i18n({ zh: '提醒规则在规则窗口值的 10% 容差内匹配，取绝对差最小者，平局取较大规则值；未匹配或窗口未知时使用全局设置。' }).volatile(),
         nudgeEverySteps: z.number().step(1).min(1).default(DEFAULT_NUDGE_EVERY_STEPS)
-            .description('Cooldown in steps between reminder bursts; context must also grow by at least 2%.')
-            .i18n({ zh: '提醒冷却步数；上下文还须增长至少 2%。连续强提醒期间不受此间隔限制。' }).volatile(),
+            .description('Cooldown in admitted steps between reminder bursts; actual priced context occupancy, not growth alone, triggers reminders. A strong burst is not limited by this interval.')
+            .i18n({ zh: '提醒冷却步数；按实际计费上下文占用触发，而非只看新增内容；连续强提醒期间不受此间隔限制。' }).volatile(),
         approveCompact: z.boolean().default(true)
             .description('Ask for consent before the `compact` tool replaces retained history; Full access does not prompt. When off, the `compact` tool skips downstream pre-execute policy, but built-in guards still apply. Auto review may still run if it precedes this policy. This setting only affects the `compact` tool.')
             .i18n({ zh: '模型的 compact 工具用摘要替换历史前请求确认；“完全权限”档无需确认。关闭后，compact 工具跳过下游预执行策略，但内置 guard 仍然生效。若 Auto 审查先于该策略执行，仍可能审查。该设置只影响 compact 工具。' }).volatile(),

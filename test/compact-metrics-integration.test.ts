@@ -8,14 +8,18 @@ import { registerCompressTools } from '../src/compress-tool.ts'
 import { createTestSession } from './session-fixture.ts'
 import type { Session } from '@deepseek-ai/dsh-session'
 
-function fixture(failAt?: 'before' | 'after') {
-  const session = createTestSession(`metrics-${failAt ?? 'normal'}`)
+function fixture(
+  failAt?: 'before' | 'after',
+  options: { historyRepeats?: number; summary?: string } = {},
+) {
+  const session = createTestSession(`metrics-${failAt ?? 'normal'}-${options.historyRepeats ?? 500}`)
   session.append([['turn/start', { turn: 1 }]])
+  const repeats = options.historyRepeats ?? 500
   const append = (text: string) => session.append([['user/message', createUserMessage({
     source: { kind: 'user' }, content: [{ type: 'text', text }],
   }), { surfaceOp: 'append' }]])[0]!.seq
-  const start = append('old history '.repeat(500))
-  const end = append('more history '.repeat(500))
+  const start = append('old history '.repeat(repeats))
+  const end = append('more history '.repeat(repeats))
   const meter = new TokenMeter(new Context())
   const before = meter.measure(session).nodes
   const engine = Object.create(Engine.prototype) as Engine
@@ -48,7 +52,7 @@ function fixture(failAt?: 'before' | 'after') {
   const dispose = registerCompressTools(ctx as never)
   const tool = registered.get('compact')
   assert.ok(tool)
-  const run = () => tool.execute({ start, end, summary: 'Short durable summary.' }, {
+  const run = (summary = options.summary ?? 'Short durable summary.', range = { start, end }) => tool.execute({ ...range, summary }, {
     agent: { session }, signal: new AbortController().signal,
   }) as Promise<Record<string, any>>
   return { session, meter, before, start, end, run, dispose }
@@ -70,8 +74,47 @@ test('registered compact reports routed replacement and framed checkpoint from a
     if (checkpoint?.type !== 'user/message') throw new Error('checkpoint missing')
     assert.equal(checkpoint.data.source.kind, 'compact-checkpoint')
     assert.equal(result.replacedRouteTokens, replaced)
+    assert.equal(result.checkpointSeq, after[0]!.seq)
     assert.equal(result.checkpointTokens, after[0]!.tokens)
     assert.equal(result.netEstimatedTokensSaved, replaced - after[0]!.tokens)
+    assert.equal(result.checkpointStillLarge, false)
+    assert.equal(result.retrySuggested, false)
+    assert.doesNotMatch(result.message, /Self-check:/)
+  } finally { f.dispose() }
+})
+
+test('registered compact self-checks a still-large checkpoint and suggests a shorter follow-up', async () => {
+  const summary = 'summary '.repeat(4000)
+  const f = fixture(undefined, { historyRepeats: 5000, summary })
+  try {
+    const result = await f.run()
+    assert.equal(result.ok, true, result.message)
+    assert.ok(result.checkpointTokens >= 5000, `expected a large checkpoint, got ${result.checkpointTokens}`)
+    assert.equal(result.checkpointStillLarge, true)
+    assert.equal(result.retrySuggested, true)
+    assert.match(result.message, /Self-check: the framed checkpoint is still/)
+    assert.match(result.message, /compact that checkpoint again with a shorter summary/)
+  } finally { f.dispose() }
+})
+
+test('registered compact self-checks low savings even when the checkpoint is not large', async () => {
+  const f = fixture(undefined, { historyRepeats: 1000, summary: 'summary '.repeat(2000) })
+  try {
+    const result = await f.run()
+    assert.equal(result.ok, true, result.message)
+    assert.equal(result.checkpointStillLarge, false)
+    assert.equal(result.retrySuggested, true)
+    assert.ok(result.savingsRatio < 0.5, `expected a low savings ratio, got ${result.savingsRatio}`)
+    assert.match(result.message, /Self-check: the new checkpoint reclaims only/)
+    assert.match(result.message, /Retry with a significantly shorter summary/)
+    const seq = f.session.surface.nodes[0]!
+    assert.equal(result.checkpointSeq, seq)
+    assert.ok(result.message.includes(`start=${seq} and end=${seq}`))
+    const retry = await f.run('Shorter summary.', { start: result.checkpointSeq, end: result.checkpointSeq })
+    assert.equal(retry.ok, true, retry.message)
+    assert.equal(retry.replacedRouteTokens, result.checkpointTokens)
+    assert.equal(retry.checkpointSeq, f.session.surface.nodes[0])
+    assert.notEqual(retry.checkpointSeq, seq)
   } finally { f.dispose() }
 })
 
@@ -88,6 +131,7 @@ for (const failure of ['before', 'after'] as const) {
       if (checkpoint?.type !== 'user/message') throw new Error('checkpoint missing')
       assert.equal(checkpoint.data.source.kind, 'compact-checkpoint')
       assert.equal('replacedRouteTokens' in result, false)
+      assert.equal('checkpointSeq' in result, false)
       assert.equal('checkpointTokens' in result, false)
       assert.equal('netEstimatedTokensSaved' in result, false)
     } finally { f.dispose() }

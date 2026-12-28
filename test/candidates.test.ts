@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { buildTargets, planRangeBlocks } from '../src/compress-tool.ts'
 import Engine from '../src/engine.ts'
+import { estimateCheckpointCost } from '../src/compaction-metrics.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { createTestSession } from './session-fixture.ts'
 
@@ -196,7 +197,61 @@ test('many protected nodes do not create an unbounded candidate response', () =>
   assert.ok(result.currentTurnRanges.every(span => f.surface.indexOf(span.start) <= f.surface.indexOf(span.end)))
 })
 
-test('native transaction accepts a checkpoint-to-tail range with descending endpoint seqs', async () => {
+test('oversized old checkpoints are recursive candidates and net savings ranks earlier history', () => {
+  const f = fixture()
+  const tokens = new Map<number, number>([[1, 32_000], [2, 10_000]])
+  f.events.get(1).type = 'user/message'
+  f.events.get(1).data = {
+    source: { kind: 'compact-checkpoint' },
+    content: [{ type: 'text', text: 'large old checkpoint' }],
+  }
+  f.events.get(2).data = { message: { content: [{ type: 'text', text: 'assistant after checkpoint' }] } }
+  f.ctx.tokenMeter.measure = () => ({
+    nodes: f.surface.map(seq => ({ seq, tokens: tokens.get(seq) ?? 3000 })),
+    totalTokens: f.surface.reduce((sum, seq) => sum + (tokens.get(seq) ?? 3000), 0),
+  })
+  const built = buildTargets(f.ctx, f.session)
+  const checkpoint = built.targets.find(span => span.start === 1)
+  assert.ok(checkpoint)
+  assert.equal(checkpoint.replacesCheckpoint, true)
+  const estimate = estimateCheckpointCost(32_000)
+  assert.equal(checkpoint.estimatedCheckpointTokens, estimate.estimatedCheckpointTokens)
+  assert.equal(checkpoint.estimatedNetTokensSaved, estimate.estimatedNetTokensSaved)
+  // The wider range has the largest net saving; the old checkpoint is the next
+  // best candidate and is explicitly marked for recursive compaction.
+  assert.equal(built.candidates[0]!.kind, 'range')
+  assert.equal(built.candidates[0]!.start, 1)
+  assert.equal(built.candidates[0]!.end, 2)
+  assert.equal(built.candidates[0]!.replacesCheckpoint, undefined)
+  assert.equal(built.candidates[1]!.kind, 'target')
+  assert.equal(built.candidates[1]!.start, 1)
+  assert.equal(built.candidates[1]!.replacesCheckpoint, true)
+
+  // A small checkpoint is not offered as a standalone target, while a range
+  // containing it and real history still is.
+  tokens.set(1, 600)
+  const small = buildTargets(f.ctx, f.session)
+  assert.equal(small.targets.some(span => span.start === 1), false)
+  assert.ok(small.ranges.some(span => span.start === 1))
+})
+
+test('a checkpoint offered as both a range and a target uses one ranked slot', () => {
+  const f = fixture()
+  f.surface.splice(f.surface.indexOf(2), 1)
+  f.events.get(1).data.source.kind = 'compact-checkpoint'
+  f.ctx.tokenMeter.measure = () => ({
+    nodes: f.surface.map(seq => ({ seq, tokens: 5_000 })),
+    totalTokens: f.surface.length * 5_000,
+  })
+  const built = buildTargets(f.ctx, f.session)
+  assert.equal(built.ranges.length, 1)
+  assert.equal(built.targets.length, 1)
+  assert.equal(built.candidates.length, 1)
+  assert.equal(built.candidates[0]!.kind, 'range')
+  assert.equal(built.candidates[0]!.replacesCheckpoint, true)
+})
+
+test('native transaction accepts descending checkpoint ranges and recompacts the resulting checkpoint', async () => {
   const session = createTestSession('candidates-checkpoint-order')
   session.append([['turn/start', { turn: 1 }]])
   const message = (text: string) => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
@@ -232,4 +287,9 @@ test('native transaction accepts a checkpoint-to-tail range with descending endp
   }
   const result = await engine.compactRangeWithSummary(checkpoint, tail, { session } as any, 'summary')
   assert.deepEqual(result.shadowedSeqs, [checkpoint, tail])
+  const afterFirst = session.surface.nodes
+  assert.equal(afterFirst.length, 1)
+  const firstCheckpoint = afterFirst[0]!
+  const again = await engine.compactRangeWithSummary(firstCheckpoint, firstCheckpoint, { session } as any, 'shorter')
+  assert.deepEqual(again.shadowedSeqs, [firstCheckpoint])
 })

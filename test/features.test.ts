@@ -63,7 +63,7 @@ test('strong repeat default is three and window rules preserve its configured va
   assert.equal(nudgeConfigForWindow(config, 1000).strongRepeats, 10)
 })
 
-test('inline candidate payload escapes markup, truncates by code points, includes scope and start/end previews, and respects byte budget', () => {
+test('inline candidate payload escapes markup, prioritizes earlier history, includes scope and previews, and respects byte budget', () => {
   const emoji = '🚀'.repeat(MAX_INLINE_PREVIEW_CHARS + 10)
   const bounded = boundInlinePreview(`  hello\u0000\nworld  ${emoji}`)
   assert.equal(Array.from(bounded).length, MAX_INLINE_PREVIEW_CHARS)
@@ -97,14 +97,19 @@ test('inline candidate payload escapes markup, truncates by code points, include
     end: 50,
     tokens: 120_000,
     nodes: 18,
+    estimatedCheckpointTokens: 12_000,
+    estimatedNetTokensSaved: 108_000,
     startPreview: 'Start of turn 1',
     endPreview: 'Final reply of turn 1',
   })
-  assert.equal(parsed.candidates[1].scope, 'current_turn')
-  assert.equal(parsed.candidates[1].startPreview, 'Step 1')
-  assert.equal(parsed.candidates[1].endPreview, 'Step 4')
-  assert.equal(parsed.candidates[2].preview, 'Single node')
-  assert.equal('startPreview' in parsed.candidates[2], false)
+  // Earlier-turn spans stay ahead of current-turn spans even though the
+  // current-turn range is larger than the earlier single node.
+  assert.equal(parsed.candidates[1].scope, 'earlier_turns')
+  assert.equal(parsed.candidates[1].preview, 'Single node')
+  assert.equal('startPreview' in parsed.candidates[1], false)
+  assert.equal(parsed.candidates[2].scope, 'current_turn')
+  assert.equal(parsed.candidates[2].startPreview, 'Step 1')
+  assert.equal(parsed.candidates[2].endPreview, 'Step 4')
 
   const tight = inlineTargetPayload(
     {
@@ -210,9 +215,10 @@ test('nudge respects the step frequency limit', () => {
   assert.equal(nudgePressure(90_000, 100_000, 12, state, cfg(), { strongEnabled: false }).nudge, true)
 })
 
-test('nudge does not repeat when pressure barely moved', () => {
+test('nudge repeats by actual cost after the step interval without new growth', () => {
   const state: NudgeState = { lastStep: 1, lastTokens: 80_000 }
-  assert.equal(nudgePressure(80_500, 100_000, 20, state, cfg(), { strongEnabled: false }).nudge, false)
+  assert.equal(nudgePressure(80_500, 100_000, 20, state, cfg(), { strongEnabled: false }).nudge, true)
+  assert.equal(nudgePressure(80_500, 100_000, 8, state, cfg(), { strongEnabled: false }).nudge, false)
 })
 
 test('unknown window falls back to twice the token floor', () => {
@@ -310,7 +316,8 @@ test('the reminder quotes the reading instead of a vague warning', () => {
 
 test('the reminder says the target list is not the limit of what may be compacted', () => {
   const text = buildReminder({ tokens: 1, window: undefined, ratio: 0.2 })
-  assert.match(text, /single candidate nodes, not the limit/)
+  assert.match(text, /candidates with earlier turns first/)
+  assert.match(text, /separate ranges and nodes are not the limit/)
   assert.match(text, /ONE large, contiguous, completed block/)
   assert.match(text, /model window unknown/)
 })
@@ -326,7 +333,9 @@ test('the interval reminder compacts at a safe pause instead of waiting for the 
   assert.match(text, /earlier finished stages of the current turn may also be considered when the tool exposes them/)
   assert.match(text, /Keep out: the current request and unfinished work/)
   assert.doesNotMatch(text, /Keep out: the current turn/)
-  assert.match(text, /checkpoints and injected reminders are already compressed/i)
+  assert.match(text, /old checkpoints are summaries, not guarantees of compactness/i)
+  assert.match(text, /large checkpoint.*valid recompression target/i)
+  assert.match(text, /Only small injected reminders can be skipped/)
   assert.doesNotMatch(text, /Compact now, in this turn/)
 })
 
@@ -344,6 +353,7 @@ test('the strong reminder prioritizes a safe attempt after the current edit', ()
   assert.match(text, /continue the task normally and revisit at a later safe pause/)
   assert.match(text, /If the user declined compaction or asked you not to retry/)
   assert.match(text, /Use normal approval when required/)
+  assert.match(text, /large old checkpoint is a valid recompression target/i)
 })
 
 test('the turn reminder compacts before the new task starts', () => {
@@ -352,6 +362,7 @@ test('the turn reminder compacts before the new task starts', () => {
   assert.match(text, /Before you begin/)
   assert.match(text, /Keep the current request, unfinished work/)
   assert.match(text, /start the task normally/)
+  assert.match(text, /Old checkpoints are not automatically compact/i)
 })
 
 test('a new turn above the threshold nudges without waiting for the step interval', () => {
